@@ -300,7 +300,10 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
   if (p === '/search') return catalog.search(prof, q.q ?? '');
   if (p === '/watchlist') return groups.resolve(catalog.watchlist(prof).map(c => c.id), prof);
   if (parts[0] === 'watchlist') { catalog.kids.assert(id, prof); if (method === 'PUT') db.run('INSERT OR IGNORE INTO watchlist VALUES(?,?,?)', prof, id, now()); else db.run('DELETE FROM watchlist WHERE profile_id=? AND media_id=?', prof, id); return; }
-  if (p === '/history') return catalog.history(prof, Number(q.page ?? 1));
+  if (p === '/history') {
+    if (q.groupHistory !== undefined && !['true', 'false'].includes(q.groupHistory)) throw new ApiFailure(400, 'invalid-request');
+    return catalog.history(prof, Number(q.page ?? 1), q.groupHistory === undefined ? undefined : q.groupHistory === 'true');
+  }
   if (parts[0] === 'history' && id === 'media' && parts[2] && method === 'DELETE') { db.run('DELETE FROM progress WHERE profile_id=? AND episode_id IN (SELECT id FROM episodes WHERE media_id=?)', prof, parts[2]); return; }
   if (parts[0] === 'history') { db.run('DELETE FROM progress WHERE profile_id=? AND episode_id=?', prof, id); return; }
   if (p === '/progress') {

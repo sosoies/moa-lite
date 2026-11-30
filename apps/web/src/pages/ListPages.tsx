@@ -65,8 +65,10 @@ export function MyListPage() {
 }
 
 export function HistoryPage() {
-  const history = useHistory();
   const settings = useSettings();
+  const profile = currentProfileId();
+  const history = useHistory(settings.data?.groupHistory, !settings.isPending);
+  const more = useRef<HTMLDivElement>(null);
   const client = useQueryClient();
   const [confirm, setConfirm] = useState<HistoryEntry | null>(null);
   const [busy, setBusy] = useState(false);
@@ -79,28 +81,43 @@ export function HistoryPage() {
       const grouped = entry.groupedCount !== undefined;
       await api(grouped ? `/history/media/${encodeURIComponent(entry.media.id)}` : `/history/${encodeURIComponent(entry.episode.id)}`, { method: "DELETE" });
       setConfirm(null);
-      void client.invalidateQueries({ queryKey: keys.history });
+      await client.invalidateQueries({ queryKey: [...keys.history, profile] });
       void client.invalidateQueries({ queryKey: ["home"] });
     } catch {
       setError("기록을 삭제하지 못했어요. 잠시 후 다시 시도해 주세요.");
     } finally { setBusy(false); }
   };
-  const grouping = settings.data?.groupHistory ?? true;
-  // One save at a time: the switch stays disabled until the server answers, so toggles cannot race.
+  const first = history.data?.pages[0]?.items[0];
+  const grouping = first ? first.groupedCount !== undefined : settings.data?.groupHistory;
   const setGrouping = async (groupHistory: boolean) => {
     setSaving(true); setError("");
-    client.setQueryData<Settings>(keys.settings, old => (old ? { ...old, groupHistory } : old));
-    try { client.setQueryData(keys.settings, await api<Settings>("/settings", { method: "PATCH", body: { groupHistory } })); }
-    catch { setError("설정을 저장하지 못했어요."); await client.invalidateQueries({ queryKey: keys.settings }); }
+    try {
+      const saved = await api<Settings>("/settings", { method: "PATCH", body: { groupHistory } });
+      if (currentProfileId() !== profile) return;
+      client.removeQueries({ queryKey: [...keys.history, profile, saved.groupHistory], type: "inactive" });
+      client.setQueryData<Settings>(keys.settings, old => old ? { ...old, groupHistory: saved.groupHistory } : saved);
+    } catch { setError("설정을 저장하지 못했어요."); }
     finally { setSaving(false); }
-    void client.invalidateQueries({ queryKey: keys.history });
   };
-  const items = history.data?.items ?? [];
+  const entries = history.data?.pages.flatMap(page => page.items) ?? [];
+  const items = [...new Map(entries.map(entry => [entry.groupedCount !== undefined ? entry.media.id : entry.episode.id, entry])).values()];
+  const { hasNextPage, isFetching, isError, fetchNextPage } = history;
+  useEffect(() => {
+    if (!more.current || !hasNextPage || isFetching || isError || saving || busy || !window.IntersectionObserver) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        void fetchNextPage();
+      }
+    }, { rootMargin: "240px" });
+    observer.observe(more.current);
+    return () => observer.disconnect();
+  }, [hasNextPage, isFetching, isError, saving, busy, fetchNextPage, items.length]);
   return (
     <div className="page-pad">
       <header className="page-head page-head-row">
         <h1>시청 기록</h1>
-        {settings.data && <label className="history-grouping"><span>작품별로 보기</span><Toggle label="작품별로 보기" checked={grouping} disabled={saving} onChange={value => void setGrouping(value)} /></label>}
+        {grouping !== undefined && <label className="history-grouping"><span>작품별로 보기</span><Toggle label="작품별로 보기" checked={grouping} disabled={saving || busy} onChange={value => void setGrouping(value)} /></label>}
       </header>
       {error && !confirm && <p className="history-error" role="alert">{error}</p>}
       {history.isPending && <div className="history-list">{Array.from({ length: 5 }, (_, i) => <Skeleton key={i} className="history-sk" />)}</div>}
@@ -122,12 +139,16 @@ export function HistoryPage() {
                 <small>{[new Date(entry.watchedAt).toLocaleString("ko-KR", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" }), episodes].filter(Boolean).join(" · ")}</small>
               </Link>
               {count !== undefined
-                ? <button className="icon-btn" aria-label={`${entry.media.title} 작품 기록 모두 삭제`} title="작품 기록 모두 삭제" disabled={busy} onClick={() => { setError(""); if (count > 1) setConfirm(entry); else void remove(entry); }}><Trash2 size={18} /></button>
-                : <button className="icon-btn" aria-label="기록에서 삭제" title="기록에서 삭제" disabled={busy} onClick={() => void remove(entry)}><X size={18} /></button>}
+                ? <button className="icon-btn" aria-label={`${entry.media.title} 작품 기록 모두 삭제`} title="작품 기록 모두 삭제" disabled={busy || saving} onClick={() => { setError(""); if (count > 1) setConfirm(entry); else void remove(entry); }}><Trash2 size={18} /></button>
+                : <button className="icon-btn" aria-label="기록에서 삭제" title="기록에서 삭제" disabled={busy || saving} onClick={() => void remove(entry)}><X size={18} /></button>}
             </li>
           );
         })}
       </ul>
+      {isError && <EmptyState title="시청 기록을 불러오지 못했어요" action={<Button onClick={() => void (history.isFetchNextPageError ? fetchNextPage() : history.refetch())}>다시 시도</Button>} />}
+      {hasNextPage && !isError && <div className="source-more" ref={more}>
+        <Button disabled={isFetching || saving || busy} onClick={() => void fetchNextPage()}>{isFetching ? "불러오는 중…" : "더 보기"}</Button>
+      </div>}
       {confirm && <ConfirmDialog title="작품 기록을 모두 삭제할까요?" confirmLabel="모두 삭제" busy={busy} onConfirm={() => void remove(confirm)} onClose={() => { setConfirm(null); setError(""); }}>
         <p>‘{confirm.media.title}’의 {confirm.groupedCount}개 회차 기록과 이어볼 위치가 모두 지워져요.</p>
         {error && <p className="history-error" role="alert">{error}</p>}

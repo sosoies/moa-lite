@@ -41,6 +41,9 @@ test('completed progress promotes next episode; history groups before pagination
     assert.equal(history.items[0].groupedCount,undefined);
     assert.equal((await get('/api/history?page=2')).items.length,3);
     await settings(true);
+    assert.equal((await get('/api/history?page=2&groupHistory=false')).items.length,3);
+    assert.equal((await get('/api/history?page=2&groupHistory=true')).items.length,0);
+    assert.equal((await get('/api/settings')).groupHistory,true);
     assert.equal(db.get('SELECT COUNT(*) n FROM progress WHERE profile_id=?',profile)!.n,43);
     await app.inject({method:'POST',url:'/api/progress',headers,payload:{episodeId:'ep43',position:1400,duration:1400}});
     assert.ok(!(await get('/api/home?providers=local')).rows.find((r:any)=>r.kind==='continue')?.items.some((c:any)=>c.id==='show'));

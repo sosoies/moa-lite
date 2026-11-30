@@ -6,6 +6,7 @@ import { chromium, type Page, type BrowserContext } from 'playwright-core';
 import { build } from 'esbuild';
 import { createLiteApplication } from '../server/app.js';
 import { MemoryDocuments } from '../server/documents.js';
+import { synchronize } from '../server/sync.js';
 import { fixtureTransport, registry, repository, source } from './fixtures.js';
 import { compareOriginalUi } from './ui-reference.js';
 const root = resolve(import.meta.dirname, '../../..'), artifacts = resolve(root, '.state/verification');
@@ -368,6 +369,46 @@ try {
   await sync(a); await sync(b);
   assert(!(await api(b, '/history')).items.some((item: any) => item.media.id === media.id));
   console.log('PASS grouped history cancellation, per-episode view and whole-title deletion synced across devices');
+  // A new device can restore more than one page of episodes for a single title.
+  const historyMedia = 'history-pages', watchedAt = '2020-01-01';
+  const change = (key: string[], value: Record<string, unknown>) => ({ key: JSON.stringify(key), base: 0, value });
+  const historyChanges = [change(['media', historyMedia], { id: historyMedia, folder_id: null, title: 'History fixture', type: 'series', metadata: '{}', added_at: watchedAt })];
+  for (let n = 1; n <= 41; n++) {
+    const id = `history-episode-${String(n).padStart(2,'0')}`;
+    historyChanges.push(
+      change(['episodes', id], { id, media_id: historyMedia, season: 1, number: n, title: `Episode ${n}`, duration: 600, thumb: null }),
+      change(['progress', profile.id, id], { profile_id: profile.id, episode_id: id, position: 60, duration: 600, completed: 0, updated_at: watchedAt })
+    );
+  }
+  historyChanges.push(
+    change(['source_media', historyMedia], { media_id: historyMedia, source_id: sourceId, url: '/history-fixture', detail_at: 0 }),
+    change(['source_episodes', 'history-episode-01'], { episode_id: 'history-episode-01', url: '/history-fixture/ep1' })
+  );
+  assert.deepEqual((await synchronize(store, me.id, { since: 0, changes: historyChanges })).conflicts, []);
+  await sync(a); await sync(b);
+  assert.equal((await api(b, '/history?groupHistory=true')).items.find((item: any) => item.media.id === historyMedia)?.groupedCount, 41);
+  await a.goto(origin + '/history');
+  const historyRows = a.locator('.history-item');
+  await a.waitForFunction(() => document.querySelectorAll('.history-item').length === 40);
+  await historyRows.nth(39).scrollIntoViewIfNeeded();
+  const lastEpisode = a.locator('.history-thumb[href="/watch/history-episode-01"]');
+  await lastEpisode.waitFor();
+  assert.equal(await a.locator('.history-body[href="/title/history-pages"]').count(), 41);
+  await lastEpisode.click();
+  await a.waitForURL('**/watch/history-episode-01');
+  await a.waitForFunction(() => (document.querySelector('video')?.readyState ?? 0) >= 2);
+  await a.goBack();
+  await a.getByRole('switch', { name: '작품별로 보기' }).click();
+  const groupedHistory = a.getByRole('button', { name: 'History fixture 작품 기록 모두 삭제' });
+  await groupedHistory.waitFor();
+  assert.equal(await a.locator('.history-body[href="/title/history-pages"]').count(), 1);
+  await groupedHistory.click();
+  await erase.getByRole('button', { name: '모두 삭제', exact: true }).click();
+  await groupedHistory.waitFor({ state: 'detached' });
+  assert(!(await api(a, '/history?groupHistory=true')).items.some((item: any) => item.media.id === historyMedia));
+  await sync(a); await sync(b);
+  assert(!(await api(b, '/history?groupHistory=true')).items.some((item: any) => item.media.id === historyMedia));
+  console.log('PASS restored 41 episodes, played a page-two entry, regrouped and synced whole-title deletion');
   assert(!requests.some(path => /\/api\/.*(?:\.mp4|\.m3u8|\.ts)/.test(path)));
   assert.deepEqual(errors, []);
   console.log('PASS existing MOA desktop/mobile title UI, SPA direct entry, no video transfer through API, no browser errors');

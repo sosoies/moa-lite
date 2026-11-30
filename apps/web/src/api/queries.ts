@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { deviceSettingsPatch, loadDevicePrefs, saveDevicePrefs, useDevicePrefs, useTitleGrouping } from "../lib/device-prefs";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Account, HomeResponse, LibraryFolder, MediaCard, MediaDetail, MediaType, Page, Profile, ScanStatus, SearchGroup, Settings, HistoryEntry } from "@moa/shared";
 import { api, currentProfileId } from "../lib/api";
 
@@ -47,7 +47,21 @@ export const useSearch = (q: string) =>
   });
 
 export const useWatchlist = () => useQuery({ queryKey: keys.watchlist, queryFn: () => api<MediaCard[]>("/watchlist") });
-export const useHistory = () => useQuery({ queryKey: keys.history, queryFn: () => api<Page<HistoryEntry>>("/history") });
+interface HistoryPageParam { page: number; groupHistory?: boolean }
+export const useHistory = (groupHistory: boolean | undefined, enabled: boolean) => useInfiniteQuery({
+  enabled,
+  queryKey: [...keys.history, currentProfileId(), groupHistory],
+  initialPageParam: { page: 1, groupHistory } as HistoryPageParam,
+  queryFn: ({ pageParam, signal }) => {
+    const params = new URLSearchParams({ page: String(pageParam.page) });
+    if (pageParam.groupHistory !== undefined) params.set("groupHistory", String(pageParam.groupHistory));
+    return api<Page<HistoryEntry>>(`/history?${params}`, { signal });
+  },
+  getNextPageParam: (last, [first]) => last.hasNextPage
+    ? { page: last.page + 1, groupHistory: first.items[0]?.groupedCount !== undefined }
+    : undefined,
+  retry: false,
+});
 export const useFolders = () => useQuery({ queryKey: keys.folders, queryFn: () => api<LibraryFolder[]>("/library/folders") });
 export const useScanStatus = (poll: boolean) =>
   useQuery({ queryKey: keys.scan, queryFn: () => api<ScanStatus>("/library/status"), refetchInterval: poll ? 1500 : false });
