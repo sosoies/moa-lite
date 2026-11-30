@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { DEFAULT_DEVICE_SETTINGS, type DeviceSettings, type Settings } from '@moa/shared';
+import { DEFAULT_DEVICE_SETTINGS, isPlayerShortcuts, type DeviceSettings, type Settings } from '@moa/shared';
 import { currentProfileId } from './api';
 
 export type DevicePrefs = DeviceSettings;
@@ -12,6 +12,8 @@ function normalize(value: unknown): Partial<DeviceSettings> {
   return Object.fromEntries(Object.entries(value).filter(([key, v]) => {
     if (!Object.hasOwn(DEFAULT_DEVICE_SETTINGS, key)) return false;
     if (key in limits) return v === null && ['subtitleScale','subtitleShadow','subtitleOutline'].includes(key) || typeof v === 'number' && Number.isFinite(v) && v >= limits[key][0] && v <= limits[key][1];
+    if (key === 'playerShortcuts') return isPlayerShortcuts(v);
+    if (key === 'holdSpeed') return [1.25,1.5,2,2.5,3].includes(v as number);
     if (key === 'subtitleSize') return ['small','medium','large','xlarge'].includes(String(v));
     if (key === 'subtitleBackground') return ['original','none','soft','solid'].includes(String(v));
     return key === 'seekStep' ? [5,10,15,30].includes(v as number) : typeof v === 'boolean';

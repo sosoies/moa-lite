@@ -52,13 +52,14 @@
   color: var(--text-2);
   font-size: 1rem;
   line-height: 1.65;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  cursor: pointer;
 }
-.title-overview.is-expanded { -webkit-line-clamp: unset; cursor: auto; }
+.title-overview p { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.title-overview p.is-expanded { display: block; }
+html[data-tv] .title-overview p.is-expanded { max-height: 50vh; overflow-y: auto; }
+.title-overview, .title-overview .text-btn { scroll-margin-block: calc(var(--nav-h) + 8px) 8px; }
+.title-overview label { cursor: pointer; }
+.title-overview .text-btn { min-height: 36px; }
+@media (max-width: 760px) { .title-overview, .title-overview .text-btn { scroll-margin-block-start: 8px; } }
 .title-name.has-logo img { width: auto; max-width: min(480px, 88%); max-height: clamp(96px, 18vh, 180px); object-fit: contain; object-position: left bottom; filter: drop-shadow(0 4px 24px rgba(0, 0, 0, .45)); }
 .title-original { margin-top: 8px; color: var(--text-3); font-size: .92rem; font-weight: 600; }
 .title-tagline { margin-top: 18px; color: var(--text-2); font-size: .95rem; font-weight: 600; }
@@ -270,11 +271,15 @@
 #saved-subtitles .setting > div { flex: 1; }
 
 /* Home tab list */
-.tab-list { list-style: none; margin: 0; padding: 0; border-radius: var(--radius-l); background: var(--surface-1); overflow: hidden; }
+.tab-list { position: relative; list-style: none; margin: 0; padding: 0; border-radius: var(--radius-l); background: var(--surface-1); }
 .tab-item { display: flex; align-items: center; gap: 4px; padding: 6px 8px 6px 14px; }
 .tab-item + .tab-item { border-top: 1px solid var(--hairline); }
 .tab-item-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 8px; background: var(--surface-2); color: var(--text-3); font-size: .84rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tab-item:first-child .tab-item-icon { color: #fff; background: var(--accent); }
+.tab-drag { cursor: grab; touch-action: none; user-select: none; -webkit-touch-callout: none; }
+.tab-drag:disabled { cursor: wait; }
+.tab-item.is-dragging { position: relative; z-index: 1; border-radius: var(--radius-m); background: var(--surface-3); box-shadow: var(--shadow-pop); user-select: none; }
+.tab-item.is-dragging .tab-drag { cursor: grabbing; color: var(--accent); }
 .tab-item-body { flex: 1; min-width: 0; display: grid; gap: 2px; padding: 10px 10px; border-radius: var(--radius-s); text-align: left; }
 .tab-item-body b { font-weight: 650; }
 .tab-item-body small { color: var(--text-3); font-size: .82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1131,3 +1136,7 @@ p.remote-status-body { display: flex; align-items: center; gap: 10px; }
   .settings-panel .setting.setting-stack > div:first-child, .settings-panel .setting.setting-stack > .field { flex: initial; }
   .translation-keys > .network-actions > .translation-key-count { flex-basis: 100%; }
 }
+
+.source-detail-refresh { display: grid; justify-items: start; gap: 2px; }
+.episodes-tools { justify-content: flex-end; flex-wrap: wrap; }
+.source-detail-refresh small { color: var(--text-2); }

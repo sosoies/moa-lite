@@ -60,8 +60,9 @@ test('search has six-hour fresh/24-hour SWR; popular stays five minutes; counter
   const stats=sources.stats.snapshot();assert.equal(stats.sources.s.search.hit,1);assert.ok(stats.sources.s.search.stale>=10);
   assert.ok(stats.sources.s.search.coalesced>=19);assert.equal(stats.sources.s.detail.externalCalls,1);assert.equal(stats.sources.s.detail.hit,1);
   assert.equal(JSON.stringify(stats).includes('query'),false);assert.equal(JSON.stringify(stats).includes(mid),false);
-  // Settings changes remove old observations along with freshness.
-  sources.invalidate('s');assert.equal(db.get('SELECT * FROM source_detail_observations'),undefined);
+  // Settings changes clear freshness and completion evidence, retaining the last verified list.
+  sources.invalidate('s');assert.equal(db.get('SELECT completed FROM source_detail_observations')?.completed,0);
+  assert.equal(db.get('SELECT observed_at FROM source_episode_snapshots')?.observed_at,observation.observed_at);
  } finally {release();await sources.close();db.close();await rm(root,{recursive:true,force:true});}
 });
 

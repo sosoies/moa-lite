@@ -95,6 +95,18 @@ test('combined sync omits unchanged source code and relay avoids secrets reads; 
     const next = await sync(1); assert.equal(next.shared, undefined); assert(JSON.stringify(next).length < 100);
     store.reset(); await sync(1);
     assert.deepEqual(store.reads, ['sync:a', 'shared']); assert.deepEqual(store.writes, []); assert.deepEqual(store.rateCalls, []);
+    // A new device may have both a large installed-source bundle and years of history.
+    const shared = { repositories: [], sources: [{ code: 'a'.repeat(800_000) }, { code: 'b'.repeat(800_000) }] };
+    const rows = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [JSON.stringify(['media', String(i)]),
+      { version: i + 1, value: { id: String(i), folder_id: null, title: 'b'.repeat(13_000), type: 'series', metadata: '{}', added_at: '2026-10-05' } }]));
+    await store.compareSet('shared', 1, shared);
+    await store.compareSet('sync:a', 0, { revision: 200, rows });
+    const split = await fetch(origin + '/api/lite/sync', { method: 'POST', headers, body: JSON.stringify({ protocol: 2, since: 0, changes: [], sharedRevision: 0 }) });
+    assert.equal(split.status, 200);
+    const snapshot = await split.json();
+    assert.equal(snapshot.sharedDeferred, true); assert.equal(snapshot.shared, undefined); assert.equal(Object.keys(snapshot.rows).length, 200);
+    const restored = await fetch(origin + '/api/lite/shared', { headers }).then(r => r.json());
+    assert.equal(restored.revision, 2); assert.deepEqual(restored.value, shared);
     store.reset();
     assert.equal((await fetch(origin + '/api/lite/config', { headers })).status, 200);
     assert.deepEqual(store.reads, ['secrets']);

@@ -3,10 +3,11 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Row as RowData } from "@moa/shared";
 import { CardSkeleton, LandscapeCard, PosterCard, RankCard } from "./Cards";
+import type { HideContinue } from "./ContinueActions";
 import { Skeleton } from "./ui";
 import { cx } from "../lib/format";
 
-export function Row({ row, index = 0, rank = false }: { row: RowData; index?: number; rank?: boolean }) {
+export function Row({ row, index = 0, rank = false, onHideContinue }: { row: RowData; index?: number; rank?: boolean; onHideContinue?: HideContinue }) {
   const track = useRef<HTMLDivElement>(null);
   const [edges, setEdges] = useState({ start: true, end: false });
 
@@ -38,7 +39,7 @@ export function Row({ row, index = 0, rank = false }: { row: RowData; index?: nu
         <div ref={track} className="row-track no-scrollbar">
           {row.items.map((card, i) => rank
             ? <RankCard key={card.id} card={card} rank={i + 1} eager={index < 2 && i < 6} />
-            : <Card key={card.id} card={card} eager={index < 2 && i < 6} />)}
+            : <Card key={card.id} card={card} onHideContinue={onHideContinue} eager={index < 2 && i < 6} />)}
         </div>
         <button className={cx("row-arrow row-arrow-next", edges.end && "is-hidden")} onClick={() => page(1)} aria-label="다음" tabIndex={-1}><ChevronRight size={30} /></button>
       </div>

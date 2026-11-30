@@ -13,7 +13,8 @@ const bundle=await build({stdin:{resolveDir:resolve(root,'apps/web'),loader:'tsx
  import {createRoot} from 'react-dom/client';
  import {SubtitleStyleControls} from './src/components/SubtitleStyleControls';
  import {devicePrefs,useDevicePrefs,loadDevicePrefs,saveDevicePrefs} from './src/lib/device-prefs';
- import {subtitleOffsetForEpisode,rememberSubtitleOffset} from './src/player/subtitle-preference';
+ import {subtitleOffsetForEpisode,rememberSubtitleOffset,subtitlePreference,restoreSubtitle} from './src/player/subtitle-preference';
+ import {importedTrack,cacheSelectedUpload,cachedUpload,forgetSubtitleFiles} from './src/player/subtitle-file-cache';
  import {materializeInline,releaseAllInline} from '../lite/client/inline-playback';
  import Hls from 'hls.js';
  localStorage.setItem('moa-lite.account','a');localStorage.setItem('moa.profile','p');
@@ -22,7 +23,8 @@ const bundle=await build({stdin:{resolveDir:resolve(root,'apps/web'),loader:'tsx
  const client=new QueryClient({defaultOptions:{queries:{staleTime:Infinity}}});client.setQueryData(['settings'],{subtitleSize:'medium'});
  function Screen(){const settings=useSettings().data;const save=useSaveSettings();window.initialSave??=save;const [updates,setUpdates]=useState(0);useEffect(()=>setUpdates(n=>n+1),[settings]);return <><output id='updates'>{updates}</output><SubtitleStyleControls settings={settings} save={save}/></>;}
  createRoot(document.getElementById('app')).render(<QueryClientProvider client={client}><Screen/></QueryClientProvider>);
- window.harness={prefs:devicePrefs,save:saveDevicePrefs,offset:subtitleOffsetForEpisode,remember:rememberSubtitleOffset,
+ window.harness={subtitlePreference,restoreSubtitle,file:async(id,bytes=20)=>{const track=importedTrack('선택.vtt','vtt',id,new Blob([new Uint8Array(bytes)]));await cacheSelectedUpload(track);URL.revokeObjectURL(track.url);},
+ hasFile:async id=>{const track=await cachedUpload(id,new AbortController().signal);if(track)URL.revokeObjectURL(track.url);return !!track;},forgetSubtitleFiles,prefs:devicePrefs,save:saveDevicePrefs,offset:subtitleOffsetForEpisode,remember:rememberSubtitleOffset,
  profile:async(account,id)=>{localStorage.setItem('moa-lite.account',account);localStorage.setItem('moa.profile',id);await loadDevicePrefs({subtitleSize:'medium'},new AbortController().signal);window.dispatchEvent(new Event('moa:device-prefs'));},
  play:async url=>{const session={sessionId:'fixture',url,mime:'video/mp4'};materializeInline(session);const hls=new Hls();window.hls=hls;window.session=session;
  hls.on(Hls.Events.ERROR,(_e,d)=>{if(d.fatal)window.playbackError=d.details});hls.loadSource(session.url);hls.attachMedia(document.querySelector('video'));},
@@ -56,6 +58,29 @@ try {
  assert.equal(await page.evaluate(()=>(window as any).harness.prefs().subtitleScale),null);
  assert.equal(await page.evaluate(()=>(window as any).harness.offset('e1')),0);
  console.log('PASS original subtitle sliders/preview on mobile, legacy migration, profile/account isolation and episode-only timing');
+ const migration=await page.evaluate(async()=>{
+   const h=(window as any).harness;await h.profile('a','p');localStorage.setItem('moa-lite.profile.a','p');
+   const legacy='moa.subtitleChoice:'+JSON.stringify(['p','legacy']);
+   localStorage.setItem(legacy,JSON.stringify({id:'extension-1',episodeId:'legacy',label:'Korean',lang:'ko',format:'vtt',source:'extension'}));
+   const selected=h.subtitlePreference('legacy');
+   const reindexed={...selected,id:'extension-0',choiceId:'extension:'+'f'.repeat(64),url:'blob:synthetic'};
+   const restored=await h.restoreSubtitle('legacy',[reindexed],selected,new AbortController().signal);
+   await h.profile('b','p');const otherAccount=h.subtitlePreference('legacy');await h.profile('a','q');const otherProfile=h.subtitlePreference('legacy');
+   return {restored:restored?.choiceId,removed:localStorage.getItem(legacy)===null,isolated:otherAccount===undefined&&otherProfile===undefined};
+ });
+ assert.deepEqual(migration,{restored:'extension:'+'f'.repeat(64),removed:true,isolated:true});
+ console.log('PASS legacy track selection follows an unambiguous reordered track and migrates only to its account/profile');
+ const cacheChecks=await page.evaluate(async()=>{
+   const h=(window as any).harness,first='upload:'+'1'.repeat(64),second='upload:'+'2'.repeat(64);
+   await h.profile('a','p');await h.file(first,9*1024*1024);const own=await h.hasFile(first);
+   await h.profile('a','q');const otherProfile=await h.hasFile(first);
+   await h.profile('b','p');const otherAccount=await h.hasFile(first);
+   await h.profile('a','p');await h.file(second,9*1024*1024);const evicted=await h.hasFile(first),newest=await h.hasFile(second);
+   await h.forgetSubtitleFiles('a');const afterLogout=await h.hasFile(second);
+   return {own,otherProfile,otherAccount,evicted,newest,afterLogout};
+ });
+ assert.deepEqual(cacheChecks,{own:true,otherProfile:false,otherAccount:false,evicted:false,newest:true,afterLogout:false});
+ console.log('PASS selected-upload device cache isolates profiles/accounts, enforces the byte cap and clears on logout');
  const key=Buffer.alloc(16,7),iv=Buffer.alloc(16,0);
  const seen:string[]=[];
  await page.route('https://media.example.org/**',async route=>{const path=new URL(route.request().url()).pathname;seen.push(path);const bytes=await readFile(resolve(root,'apps/lite/test/assets',path.slice(1)));const cipher=createCipheriv('aes-128-cbc',key,iv);await route.fulfill({body:Buffer.concat([cipher.update(bytes),cipher.final()]),contentType:'video/mp2t',headers:{'Access-Control-Allow-Origin':'*'}});});

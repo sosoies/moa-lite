@@ -1,7 +1,10 @@
+import { clearResumeScenes } from '../player/resume-scene';
+import { useSettingSaveFeedback } from '../components/useSettingSaveFeedback';
 import { SubtitleStyleControls } from '../components/SubtitleStyleControls';
 import { remotePreference, setRemotePreference, type RemotePreference } from "../lib/remote";
 import { NavigationSettings } from "../components/NavigationSettings";
-import { useDevicePrefs, setDevicePref, type DevicePrefs } from "../lib/device-prefs";
+import { PlayerShortcutSettings } from "../components/PlayerShortcutSettings";
+import { useDevicePrefs, setDevicePref, saveDevicePrefs, type DevicePrefs } from "../lib/device-prefs";
 import { Play, Subtitles, LayoutGrid, UserRound, Gamepad2, FlaskConical, Users, Languages, ChevronLeft, Info, ChevronRight, Puzzle, Folder, FolderOpen, FolderPlus, RefreshCw, Trash2, Tv, X } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { useEffect, useState } from "react";
@@ -182,7 +185,8 @@ export function SettingsPage() {
   const setPref = setDevicePref;
   const settings = useSettings();
   const client = useQueryClient();
-  const admin = useMe().data?.role === "admin";
+  const account = useMe().data;
+  const admin = account?.role === "admin";
   const translation = useTranslationConfig().data;
   const { pathname, hash } = useLocation();
   // Grouped by where a choice applies: the profile, this device only, or the whole server.
@@ -211,11 +215,11 @@ export function SettingsPage() {
   useEffect(() => { window.scrollTo(0, 0); }, [category]);
   const categoryPath = (value: string) => `/settings#${value}`;
   const saveSettings = useSaveSettings();
-  const save = (patch: Partial<Settings>) => saveSettings(patch).catch(() => {});
+  const { save, feedback } = useSettingSaveFeedback(saveSettings);
   const s = settings.data;
   if (!s) return <div className="page-pad narrow"><header className="page-head"><h1>설정</h1></header>{settings.isError ? <EmptyState title="설정을 불러오지 못했습니다" action={<Button onClick={() => void settings.refetch()}>다시 시도</Button>} /> : <><Skeleton className="settings-sk" /><Skeleton className="settings-sk" /></>}</div>;
-  const row = (title: string, desc: string, control: React.ReactNode) => (
-    <div className="setting"><div><b>{title}</b><small>{desc}</small></div>{control}</div>
+  const row = (title: string, desc: string, control: React.ReactNode, field?: keyof Settings) => (
+    <><div className="setting"><div><b>{title}</b><small>{desc}</small></div>{control}</div>{field && feedback(field)}</>
   );
   const select = <K extends keyof Settings>(key: K, options: Array<[Settings[K], string]>) => (
     <Select className="setting-select" aria-label={String(key)} value={String(s[key])} onChange={value => void save({ [key]: (typeof s[key] === "number" ? Number(value) : value) } as Partial<Settings>)} options={options.map(([value, label]) => ({ value: String(value), label }))} />
@@ -244,11 +248,11 @@ export function SettingsPage() {
       {category === "playback" && <section className="settings-group">
         <h2>모든 기기</h2>
         <div className="settings-card">
-          {row("다음 화 자동 재생", "에피소드가 끝나면 다음 화를 이어서 재생합니다.", <Toggle label="다음 화 자동 재생" checked={s.autoplayNext} onChange={value => void save({ autoplayNext: value })} />)}
-          {s.autoplayNext && row("자동 재생 대기 시간", "다음 화 카드가 나온 뒤 재생까지 기다리는 시간", select("autoplayDelay", [[3, "3초"], [5, "5초"], [10, "10초"], [15, "15초"]]))}
+          {row("다음 화 자동 재생", "에피소드가 끝나면 다음 화를 이어서 재생합니다.", <Toggle label="다음 화 자동 재생" checked={s.autoplayNext} onChange={value => void save({ autoplayNext: value })} />, "autoplayNext")}
+          {s.autoplayNext && row("자동 재생 대기 시간", "다음 화 카드가 나온 뒤 재생까지 기다리는 시간", select("autoplayDelay", [[3, "3초"], [5, "5초"], [10, "10초"], [15, "15초"]]), "autoplayDelay")}
           <NextEpisodeLeadSetting key={currentProfileId()} seconds={s.nextEpisodeLeadSeconds ?? 0} save={value => saveSettings({ nextEpisodeLeadSeconds: value })} />
-          {row("시청 기록 작품별로 보기", "시청 기록에서 작품마다 가장 최근 회차만 보여줘요. 끄면 회차별로 모두 보여줘요.", <Toggle label="시청 기록 작품별로 보기" checked={s.groupHistory} onChange={value => void save({ groupHistory: value }).then(() => client.invalidateQueries({ queryKey: keys.history }))} />)}
-          {row("기본 화질", "네트워크가 느리면 낮은 화질이 끊김이 적어요.", select("preferredQuality", [["auto", "자동"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]]))}
+          {row("시청 기록 작품별로 보기", "시청 기록에서 작품마다 가장 최근 회차만 보여줘요. 끄면 회차별로 모두 보여줘요.", <Toggle label="시청 기록 작품별로 보기" checked={s.groupHistory} onChange={value => void save({ groupHistory: value }).then(saved => { if (saved) void client.invalidateQueries({ queryKey: keys.history }); })} />, "groupHistory")}
+          {row("기본 화질", "네트워크가 느리면 낮은 화질이 끊김이 적어요.", select("preferredQuality", [["auto", "자동"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]]), "preferredQuality")}
         </div>
       </section>}
       {category === "playback" && <section className="settings-group"><h2>이 기기에서만</h2><div className="settings-card">
@@ -258,15 +262,19 @@ export function SettingsPage() {
       </div></section>}
       {category === "controls" && <section className="settings-group"><div className="settings-card"><ConnectorLink />
         {row("TV 리모컨 모드", "방향키로 이동하고 확인 버튼으로 선택합니다. 자동 모드는 TV 감지 또는 탐색 화면의 방향키 입력으로 켜집니다.", <Select className="setting-select" aria-label="TV 리모컨 모드" value={remote} onChange={value => { setRemote(value as RemotePreference); setRemotePreference(value as RemotePreference); }} options={[{ value: "auto", label: "자동" }, { value: "on", label: "항상 켜기" }, { value: "off", label: "끄기" }]} />)}
-        {row("빠른 탐색 간격", "두 번 탭, 앞으로·뒤로 버튼과 J·L 키로 이동하는 시간", <Select className="setting-select" aria-label="빠른 탐색 간격" value={String(device.seekStep)} onChange={value => setPref("seekStep", Number(value) as DevicePrefs["seekStep"])} options={[5, 10, 15, 30].map(value => ({ value: String(value), label: `${value}초` }))} />)}
+        {row("빠른 탐색 간격", "두 번 탭, 앞으로·뒤로 버튼과 탐색 단축키로 이동하는 시간", <Select className="setting-select" aria-label="빠른 탐색 간격" value={String(device.seekStep)} onChange={value => setPref("seekStep", Number(value) as DevicePrefs["seekStep"])} options={[5, 10, 15, 30].map(value => ({ value: String(value), label: `${value}초` }))} />)}
+        {row("길게 누르기 배속", "영상이나 Space 키를 길게 누르는 동안 적용할 속도", <Select className="setting-select" aria-label="길게 누르기 배속" value={String(device.holdSpeed)} onChange={value => setPref("holdSpeed", Number(value) as DevicePrefs["holdSpeed"])} options={[1.25, 1.5, 2, 2.5, 3].map(value => ({ value: String(value), label: `${value}배속` }))} />)}
       </div></section>}
+      {category === "controls" && <PlayerShortcutSettings key={currentProfileId()} shortcuts={device.playerShortcuts} save={value => saveDevicePrefs({ playerShortcuts: value })} />}
       {category === "subtitles" && <section className="settings-group">
         <h2>언어와 자동 찾기</h2>
         <div className="settings-card">
-          {row("기본 자막 언어", "여러 자막이 있으면 이 언어를 먼저 고릅니다.", select("defaultSubtitleLang", [["ko", "한국어"], ["en", "영어"], ["ja", "일본어"], ["off", "끄기"]]))}
-          {row("한국어 자막 자동 찾기", "애니에 한국어 자막이 없으면 애니시아·자막 블로그에서 찾아 적용합니다.", <Toggle label="한국어 자막 자동 찾기" checked={s.autoFetchSubtitles} onChange={value => void save({ autoFetchSubtitles: value })} />)}
+          {row("기본 자막 언어", "여러 자막이 있으면 이 언어를 먼저 고릅니다.", select("defaultSubtitleLang", [["ko", "한국어"], ["en", "영어"], ["ja", "일본어"], ["off", "끄기"]]), "defaultSubtitleLang")}
+          {row("한국어 자막 자동 찾기", "애니에 한국어 자막이 없으면 애니시아·자막 블로그에서 찾아 적용합니다.", <Toggle label="한국어 자막 자동 찾기" checked={s.autoFetchSubtitles} onChange={value => void save({ autoFetchSubtitles: value })} />, "autoFetchSubtitles")}
           {translation && <TranslationModeRow mode={translationModeOf(s)} available={translation.configured && translation.enabled} korean={s.defaultSubtitleLang === "ko"} onChange={translationMode => void save({ translationMode })} />}
-          <SubtitleAdvancedSettings settings={s} admin={false} save={patch => void save(patch)} />
+          {feedback("translationMode")}
+          <SubtitleAdvancedSettings settings={s} admin={false} save={patch => void save(patch, "advancedSubtitles")} />
+          {feedback("advancedSubtitles")}
         </div>
       </section>}
       {category === "subtitles" && <section className="settings-group">
@@ -275,6 +283,8 @@ export function SettingsPage() {
         <p className="settings-hint">싱크는 재생 화면의 자막 설정에서 조절해요.</p>
       </section>}
       {category === "experimental" && <section className="settings-group"><h2>이 기기에서만</h2><div className="settings-card">
+        {row("탐색 장면 미리보기", "탐색 막대에서 이 기기에 이미 받은 영상의 장면을 표시해요.", <Toggle label="탐색 장면 미리보기" checked={device.seekPreview} onChange={value => setPref("seekPreview", value)} />)}
+        {row("이어보기 장면", "홈에 마지막으로 저장한 재생 위치의 장면을 표시해요. 장면은 이 기기에만 저장돼요.", <Toggle label="이어보기 장면" checked={device.showResumeScene} onChange={value => { setPref("showResumeScene", value); if (!value && currentProfileId() && account) clearResumeScenes(currentProfileId()!, undefined, account.id); }} />)}
         {row("다른 소스 시즌 모아보기", "작품 상세의 시즌 메뉴에 다른 소스에 있는 정규 시즌까지 모아 순서대로 보여줘요. 시즌을 찾는 동안 목록이 늦게 채워질 수 있어요.", <Toggle label="다른 소스 시즌 모아보기" checked={device.seasonSwitcher} onChange={value => setPref("seasonSwitcher", value)} />)}
         {row("작품 묶기", "여러 소스의 같은 작품을 카드 하나로 합쳐 보여줘요. 끄면 소스별 결과를 그대로 보여줘요.", <Toggle label="작품 묶기" checked={device.titleGrouping} onChange={value => setPref("titleGrouping", value)} />)}
       </div></section>}

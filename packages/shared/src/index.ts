@@ -48,12 +48,17 @@ export interface ProgressSummary {
 export interface SeasonInfo { kind: "season" | "part" | "final" | "movie" | "ova" | "special"; season?: number; part?: number; label: string }
 
 export interface ResumeTarget {
+  updatedAt?: string;
   episodeId: string;
   position: number;
   label: string;
   kind: 'resume' | 'next';
 }
 export interface MediaCard {
+  /** Group and observation used when hiding a card from the Continue row. */
+  groupId?: string;
+  groupMemberIds?: string[];
+  continueAsOf?: string;
   seasonInfo?: SeasonInfo;
   audio?: 'sub' | 'dub';
   baseTitle?: string;
@@ -79,6 +84,12 @@ export interface MediaCard {
   /** Next playable target; does not create viewing progress. */
   resume?: ResumeTarget;
   inWatchlist?: boolean;
+  /** Latest edition actually watched by this profile, including another edition of the saved title. */
+  resumeMediaId?: string;
+  /** Saved representative used to revalidate grouped changes. */
+  watchlistMediaId?: string;
+  unseenEpisodeCount?: number;
+  episodesUpdatedAt?: number;
   /** Short label for a corner badge, e.g. "새 에피소드", "4K". */
   badge?: string;
   addedAt?: string;
@@ -94,6 +105,7 @@ export interface MediaCard {
 export interface EpisodeProgress { position: number; duration: number; completed: boolean; updatedAt: string }
 
 export interface Episode {
+  unavailable?: boolean;
   id: string;
   mediaId: string;
   season: number;
@@ -129,6 +141,8 @@ export interface Franchise { title: string; seasons: FranchiseSeason[]; complete
 // GET /api/media/:id/franchise -> Franchise
 
 export interface MediaDetail extends MediaCard {
+  sourceCheckedAt?: number;
+  refreshing?: boolean;
   overview?: string;
   rating?: number;
   /** Seconds, movies only. */
@@ -181,7 +195,7 @@ export interface HomeResponse {
 // GET /api/media?type=&genre=&provider=&sort=recent|title|year&page= -> Page<MediaCard>
 // GET /api/genres?type= -> string[]
 
-export interface SearchGroup { provider: ProviderRef; items: MediaCard[]; error?: string }
+export interface SearchGroup { provider: ProviderRef; items: (MediaCard & { genreMatch?: boolean })[]; error?: string }
 // GET /api/search?q= -> { query: string; groups: SearchGroup[] }
 
 /* ---------- Watchlist / history / progress ---------- */
@@ -211,6 +225,8 @@ export interface ClientCapabilities {
 }
 
 export interface SubtitleTrack {
+  /** Opaque episode choice, independent of a temporary URL or provider list index. */
+  choiceId?: string;
   id: string;
   label: string;
   lang?: string;
@@ -285,6 +301,9 @@ export function preferredResolutionIndex(heights: readonly (number | undefined)[
 }
 
 export interface PlaybackSession {
+  subtitleChoiceId?: string;
+  /** Captured before source extraction, for progress saves from this playback. */
+  continueVisibility?: { token: string | null; startPosition: number };
   /** moa-lite fetches media directly; a connector may apply temporary tab rules. */
   transport?: 'direct' | 'connector';
   headers?: Record<string, string>;
@@ -349,6 +368,42 @@ export interface ScanStatus { running: boolean; phase?: "listing" | "probing" | 
 // GET    /api/library/status           -> ScanStatus
 
 /* ---------- Settings ---------- */
+
+export const PLAYER_SHORTCUT_LABELS = {
+  playPause: '재생·일시정지', seekBackward: '설정한 간격 뒤로', seekForward: '설정한 간격 앞으로',
+  volumeUp: '음량 높이기', volumeDown: '음량 낮추기', fullscreen: '전체 화면', mute: '음소거',
+  nextEpisode: '다음 화', subtitles: '자막 켜기·끄기', speedDown: '재생 속도 낮추기', speedUp: '재생 속도 높이기',
+  subtitleEarlier: '자막 0.5초 앞당기기', subtitleLater: '자막 0.5초 늦추기'
+} as const;
+export type PlayerShortcutAction = keyof typeof PLAYER_SHORTCUT_LABELS;
+export type PlayerShortcuts = Record<PlayerShortcutAction, string | null>;
+export const DEFAULT_PLAYER_SHORTCUTS: PlayerShortcuts = {
+  playPause: 'KeyK', seekBackward: 'KeyJ', seekForward: 'KeyL', volumeUp: 'ArrowUp', volumeDown: 'ArrowDown',
+  fullscreen: 'KeyF', mute: 'KeyM', nextEpisode: 'KeyN', subtitles: 'KeyC', speedDown: 'Shift+Comma',
+  speedUp: 'Shift+Period', subtitleEarlier: 'BracketLeft', subtitleLater: 'BracketRight'
+};
+const keyNames: Record<string, string> = { ArrowUp: '↑', ArrowDown: '↓', Comma: ',', Period: '.', BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Slash: '/', Backslash: '\\', Backquote: '`', Minus: '-', Equal: '=' };
+export const playerShortcutLabel = (value: string | null): string => value === null ? '' : value.split('+').map(key => key.startsWith('Key') ? key.slice(3) : keyNames[key] ?? key).join(' + ');
+const allowedCode = /^(?:Key[A-Z]|ArrowUp|ArrowDown|Comma|Period|BracketLeft|BracketRight|Semicolon|Quote|Slash|Backslash|Backquote|Minus|Equal)$/;
+
+export function keyboardShortcutKey(event: { code: string; shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean; isComposing?: boolean }): string | null {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || !allowedCode.test(event.code)) return null;
+  return `${event.shiftKey ? 'Shift+' : ''}${event.code}`;
+}
+
+export function isPlayerShortcuts(value: unknown): value is PlayerShortcuts {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length !== Object.keys(DEFAULT_PLAYER_SHORTCUTS).length) return false;
+  const used = new Set<string>();
+  return entries.every(([action, key]) => {
+    if (!Object.hasOwn(DEFAULT_PLAYER_SHORTCUTS, action)) return false;
+    if (key === null) return true;
+    if (typeof key !== 'string' || !allowedCode.test(key.replace(/^Shift\+/, '')) || used.has(key)) return false;
+    used.add(key);
+    return true;
+  });
+}
 
 export interface NavigationTab {
   sourceFilters?: Record<string, BrowseSelection>;
@@ -472,6 +527,8 @@ export interface JimakuSearch {
 export type { RemoteAccessMode, RemoteAccessState, RemoteAccessConfig, RemoteAccessConfigure, RemoteAccessStatus } from './remote-access.js';
 
 export type DeviceSettings = Pick<Settings, 'subtitleSize' | 'subtitleScale' | 'subtitleBackground' | 'subtitleShadow' | 'subtitleOutline' | 'subtitleHeight' | 'subtitlePadding'> & {
+  playerShortcuts: PlayerShortcuts; holdSpeed: 1.25 | 1.5 | 2 | 2.5 | 3;
+  seekPreview: boolean; showResumeScene: boolean;
   fullscreenOnPlay: boolean; autoSkip: boolean; seekStep: 5 | 10 | 15 | 30; videoFill: boolean; seasonSwitcher: boolean; titleGrouping: boolean;
 };
-export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = { fullscreenOnPlay: true, autoSkip: false, seekStep: 10, videoFill: false, seasonSwitcher: true, titleGrouping: true, subtitleSize: 'medium', subtitleScale: null, subtitleBackground: 'original', subtitleShadow: null, subtitleOutline: null, subtitleHeight: 0, subtitlePadding: 6 };
+export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = { seekPreview: false, showResumeScene: false, playerShortcuts: DEFAULT_PLAYER_SHORTCUTS, holdSpeed: 2, fullscreenOnPlay: true, autoSkip: false, seekStep: 10, videoFill: false, seasonSwitcher: true, titleGrouping: true, subtitleSize: 'medium', subtitleScale: null, subtitleBackground: 'original', subtitleShadow: null, subtitleOutline: null, subtitleHeight: 0, subtitlePadding: 6 };

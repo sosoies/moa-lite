@@ -1,9 +1,10 @@
+import { TitleOverview } from '../components/TitleOverview';
 import { TitleSources } from '../components/TitleSources';
-import { ArrowDownUp, ArrowLeft, Check, Clapperboard, Play, Plus, RotateCcw, ShieldCheck } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDownUp, ArrowLeft, Check, Clapperboard, Play, Plus, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import type { Episode, MediaDetail } from "@moa/shared";
-import { useMedia, useWatchlistToggle } from "../api/queries";
+import { useGroupWatchlist, useMedia, useSourceDetailRefresh, useWatchlistChange, watchlistFailureText } from "../api/queries";
 import { Artwork, TitleLogo } from "../components/Artwork";
 import { MetaLine } from "../components/Hero";
 import { MetadataCredit, PeopleRow, SimilarRow, TrailerDialog } from "../components/TitleExtras";
@@ -45,6 +46,19 @@ function EpisodeItem({ episode, highlight }: { episode: Episode; highlight?: boo
 
 const RANGE = 50;
 
+function SourceRefresh({ media }: { media: MediaDetail }) {
+  const refresh = useSourceDetailRefresh(media.id);
+  const busy = refresh.isPending || media.refreshing;
+  const failed = refresh.isError || (refresh.data?.errors.length ?? 0) > 0;
+  return <div className="source-detail-refresh">
+    <Button variant="secondary" icon={<RefreshCw size={15} />} disabled={busy} onClick={() => refresh.mutate()}>
+      {busy ? "회차 확인 중" : "회차 새로고침"}
+    </Button>
+    <small role="status">{failed ? "회차를 갱신하지 못했어요. 이전 목록을 표시합니다." :
+      media.sourceCheckedAt ? `마지막 확인 ${new Date(media.sourceCheckedAt).toLocaleString("ko-KR")}` : null}</small>
+  </div>;
+}
+
 function Episodes({ media }: { media: MediaDetail }) {
   const target = media.playTarget?.episodeId;
   const navigate = useNavigate();
@@ -72,7 +86,10 @@ function Episodes({ media }: { media: MediaDetail }) {
 
   useEffect(() => { setRange(Math.floor(Math.max(0, episodes.findIndex(episode => episode.id === target)) / RANGE)); }, [seasonNumber]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!season) return null;
+  if (!season) return media.provider.kind === "local" ? null : <section className="episodes" aria-label="회차">
+    <header className="episodes-head"><h2>회차</h2><SourceRefresh media={media} /></header>
+    <p>아직 제공된 회차가 없습니다.</p>
+  </section>;
   const rangeCount = long ? Math.ceil(episodes.length / RANGE) : 0;
   // Newest-first also flips the ranges: 1–49 · 50–99 becomes 50–99 · 1–49 and starts at the newest.
   const ranges = Array.from({ length: rangeCount }, (_, i) => descending ? rangeCount - 1 - i : i);
@@ -93,7 +110,7 @@ function Episodes({ media }: { media: MediaDetail }) {
   const regular = franchise.data?.seasons ?? [];
   const choices: (SeasonChoice & { season?: FranchiseSeason })[] = regular.length > 1
     ? regular.map(item => {
-      const here = item.mediaId === media.id && (item.seasonNumber === undefined || item.seasonNumber === season.number);
+      const here = item.current && (item.seasonNumber === undefined || item.seasonNumber === season.number);
       const code = foreignCode(item.provider.lang);
       return { key: item.key, label: item.label, count: here ? episodes.length : item.episodeCount, current: here, season: item,
         note: item.provider.id !== media.provider.id ? `${item.provider.name}${code ? ` · ${code.toUpperCase()}` : ""}` : undefined };
@@ -113,6 +130,7 @@ function Episodes({ media }: { media: MediaDetail }) {
       <header className="episodes-head">
         <h2 id="episodes-title">회차</h2>
         <div className="episodes-tools">
+          {media.provider.kind !== "local" && <SourceRefresh media={media} />}
           {long && (
             <form className="episode-jump" onSubmit={goTo}>
               <input inputMode="numeric" pattern="[0-9]*" value={jump} placeholder="회차 번호" aria-label="회차 번호로 이동" onChange={event => setJump(event.target.value.replace(/\D/g, ""))} />
@@ -176,8 +194,11 @@ export function TitlePage() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
   const media = useMedia(id);
-  const toggle = useWatchlistToggle();
-  const [expanded, setExpanded] = useState(false);
+  const savedEdition = new URLSearchParams(useLocation().search).get("savedEdition");
+  const savedGroup = useGroupWatchlist(id, savedEdition);
+  const confirmed = savedGroup.data?.inWatchlist ?? Boolean(media.data?.inWatchlist);
+  const watchlist = useWatchlistChange(id, confirmed, savedGroup.data?.grouped ? savedEdition! : undefined, savedEdition);
+  const watchlistNoteId = useId();
   const [trailer, setTrailer] = useState(false);
 
   const backButton = <button className="title-back" aria-label="이전 화면" onClick={() => window.history.state?.idx > 0 ? navigate(-1) : navigate("/")}><ArrowLeft size={16} /><span>뒤로</span></button>;
@@ -190,6 +211,14 @@ export function TitlePage() {
   }
 
   const m = media.data;
+  // Until the saved group is known the button stays "내 목록" without a pressed state, and it never
+  // writes: another edition would be the wrong target. Transient read errors retry on their own;
+  // after a lasting failure, pressing the same button checks again.
+  const groupUnknown = Boolean(savedEdition && !savedGroup.data);
+  const groupChecking = groupUnknown && savedGroup.isFetching;
+  const groupFailed = groupUnknown && savedGroup.isError && !savedGroup.isFetching;
+  const inWatchlist = !groupUnknown && watchlist.saved;
+  const watchlistNote = groupFailed ? "내 목록 상태를 확인하지 못했어요." : watchlist.failure && watchlistFailureText(watchlist.failure);
   const isMovie = m.type === "movie";
   const lang = foreignLang(m), season = seasonInfo(m);
   const episodes = m.seasons.flatMap(season => season.episodes);
@@ -234,23 +263,29 @@ export function TitlePage() {
             )}
             <Button
               variant="secondary" size="l"
-              icon={m.inWatchlist ? <Check size={22} /> : <Plus size={22} />}
-              aria-pressed={Boolean(m.inWatchlist)}
-              onClick={() => toggle.mutate({ id: m.id, add: !m.inWatchlist })}
-            >{m.inWatchlist ? "내 목록에 있음" : "내 목록"}</Button>
+              icon={inWatchlist ? <Check size={22} /> : <Plus size={22} />}
+              aria-pressed={groupUnknown ? undefined : Boolean(inWatchlist)}
+              aria-describedby={watchlistNote ? watchlistNoteId : undefined}
+              aria-disabled={watchlist.pending || groupChecking || undefined}
+              onClick={() => {
+                if (watchlist.pending || groupChecking) return;
+                if (groupUnknown) void savedGroup.refetch();
+                else watchlist.change(!inWatchlist);
+              }}
+            >{inWatchlist ? "내 목록에 있음" : "내 목록"}</Button>
             {m.trailer && <Button variant="secondary" size="l" icon={<Clapperboard size={20} />} onClick={() => setTrailer(true)}>예고편</Button>}
           </div>
+          {isMovie && m.provider.kind !== "local" && <SourceRefresh key={`refresh-${m.id}`} media={m} />}
+          {watchlistNote && <p id={watchlistNoteId} role="alert">{watchlistNote}</p>}
           {m.tagline && <p className="title-tagline">{m.tagline}</p>}
-          {m.overview && (
-            <p className={cx("title-overview", expanded && "is-expanded")} onClick={() => setExpanded(true)}>{m.overview}</p>
-          )}
+          {m.overview && <TitleOverview key={`overview-${m.id}`} text={m.overview} />}
           {m.cast?.length ? <p className="title-cast"><span>출연</span>{m.cast.slice(0, 4).join(", ")}{m.cast.length > 4 ? " 외" : ""}</p> : null}
         </div>
       </section>
 
       <div className="title-body">
-        <TitleSources key={m.id} id={m.id} title={m.title}/>
-        {!isMovie && <Episodes media={m} />}
+        <TitleSources key={`sources-${m.id}`} id={m.id} title={m.title}/>
+        {!isMovie && <Episodes key={`episodes-${m.id}`} media={m} />}
         {!!m.people?.length && <PeopleRow people={m.people} />}
         {!!m.similar?.length && <SimilarRow items={m.similar} />}
         {m.fileInfo && (

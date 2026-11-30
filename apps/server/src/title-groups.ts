@@ -42,14 +42,14 @@ export class TitleGroups {
   }
   mapping(profile: string) {
     const db = this.catalog.db;
-    const rows = db.all(`SELECT m.*,l.kind AS tmdb_kind,l.tmdb_id,l.season AS tmdb_season, t.card AS tmdb_card, (SELECT COUNT(*) FROM episodes e WHERE e.media_id=m.id) AS episode_count
+    const rows = db.all(`SELECT m.*,l.kind AS tmdb_kind,l.tmdb_id,l.season AS tmdb_season, t.card AS tmdb_card, (SELECT COUNT(*) FROM available_episodes e WHERE e.media_id=m.id) AS episode_count
       FROM media m LEFT JOIN tmdb_links l ON l.media_id=m.id AND l.status IN ('auto','manual')
       LEFT JOIN tmdb_titles t ON t.kind=l.kind AND t.tmdb_id=l.tmdb_id`);
     const overrides = new Map(db.all('SELECT * FROM title_group_overrides WHERE profile_id=?',profile).map(r => [r.media_id,r.group_id]));
     const result = new Map<string,string>(), titles = new Map<string,GroupMember[]>(), buckets = new Map<string,GroupMember[]>();
     const enabled = new Set(db.all('SELECT id FROM source_entries WHERE enabled=1').map(r => r.id));
     const localSeasons = new Map<string,number[]>();
-    for (const e of db.all(`SELECT DISTINCT e.media_id,e.season FROM episodes e JOIN media m ON m.id=e.media_id
+    for (const e of db.all(`SELECT DISTINCT e.media_id,e.season FROM available_episodes e JOIN media m ON m.id=e.media_id
       WHERE json_extract(m.metadata,'$.provider.id') IS NULL OR json_extract(m.metadata,'$.provider.id')='local'
       ORDER BY e.media_id,e.season`)) {
       const seasons = localSeasons.get(e.media_id) || []; seasons.push(e.season); localSeasons.set(e.media_id,seasons);
@@ -119,19 +119,84 @@ export class TitleGroups {
     return { id:key, manual:key.startsWith('manual:'), members:[...map].filter(([,g]) => g === key).map(([mid]) => this.catalog.card(this.catalog.db.get('SELECT * FROM media WHERE id=?',mid)!,profile)) };
   }
   resolve(ids: string[], profile: string, query?: string): MediaCard[] {
-    const map = this.mapping(profile), groups = new Map<string,MediaCard[]>();
+    return this.resolveMapped(ids, profile, this.mapping(profile), query);
+  }
+  private resolveMapped(ids: string[], profile: string, map: Map<string,string>, query?: string, saved = false): MediaCard[] {
+    const groups = new Map<string,MediaCard[]>();
     for (const id of new Set(ids)) {
       const k = map.get(id); if (!k) continue;
       const cards = groups.get(k) || [];
       cards.push(this.catalog.card(this.catalog.db.get('SELECT * FROM media WHERE id=?',id)!,profile)); groups.set(k,cards);
     }
-    return [...groups.values()].map(cards => {
+    const watched = new Map<string, string>();
+    if ((saved || query !== undefined) && groups.size) {
+      for (const row of this.catalog.db.all(`SELECT e.media_id, MAX(p.updated_at) AS latest
+        FROM progress p JOIN episodes e ON e.id=p.episode_id
+        WHERE p.profile_id=? AND (p.position>0 OR p.completed=1)
+        GROUP BY e.media_id ORDER BY latest DESC,e.media_id`, profile)) {
+        const key = map.get(row.media_id);
+        if (key && groups.has(key) && !watched.has(key)) watched.set(key, row.media_id);
+      }
+    }
+    return [...groups].map(([key, cards]) => {
       const rank = (c: MediaCard) => c.provider.lang === 'ko' ? 0 : c.provider.lang === 'all' || c.provider.kind === 'local' ? 1 : 2;
       const representative = cards.reduce((best, card) => rank(card) < rank(best) ? card : best);
-      return { ...representative,
+      const watchedId = watched.get(key);
+      const latest = watchedId && (cards.find(card => card.id === watchedId)
+        ?? this.catalog.card(this.catalog.db.get('SELECT * FROM media WHERE id=?', watchedId)!, profile));
+      return { ...representative, groupId: key, groupMemberIds: cards.map(card => card.id),
+        ...(saved ? { watchlistMediaId: representative.id } : {}),
+        ...(latest ? { resumeMediaId: latest.id, resume: latest.resume, progress: latest.progress } : {}),
         langs: [...new Set(cards.flatMap(c => c.provider.lang ? [c.provider.lang] : []))].sort(),
         ...(query?.trim() ? { relevance: Math.max(...cards.map(c => searchRelevance(c,query))) } : {}),
         sourceCount: new Set(cards.map(c => c.provider.id)).size };
+    });
+  }
+  popular(lists: { sourceId: string; ids: string[] }[], profile: string): MediaCard[] {
+    const mapping = this.mapping(profile);
+    const scores = new Map<string, { points: number; sources: number; best: number; ids: string[] }>();
+    const providers = new Set<string>();
+    for (const list of [...lists].sort((a, b) => a.sourceId.localeCompare(b.sourceId))) {
+      if (providers.has(list.sourceId)) continue;
+      providers.add(list.sourceId);
+      const seen = new Set<string>();
+      for (const [rank, id] of list.ids.slice(0, 20).entries()) {
+        const group = mapping.get(id);
+        if (!group || seen.has(group)) continue;
+        const row = this.catalog.db.get('SELECT metadata FROM media WHERE id=?', id);
+        const metadata = JSON.parse(row!.metadata);
+        if (metadata.live || metadata.provider?.id !== list.sourceId) continue;
+        seen.add(group);
+        const score = scores.get(group) ?? { points: 0, sources: 0, best: Infinity, ids: [] };
+        score.points += 20 - rank;
+        score.sources++;
+        score.best = Math.min(score.best, rank);
+        score.ids.push(id);
+        scores.set(group, score);
+      }
+    }
+    return [...scores].sort(([keyA, a], [keyB, b]) =>
+      b.points - a.points || b.sources - a.sources || a.best - b.best || keyA.localeCompare(keyB))
+      .slice(0, 10).flatMap(([, score]) => this.resolveMapped(score.ids, profile, mapping));
+  }
+  private savedIds(profile: string): string[] {
+    return this.catalog.db.all('SELECT media_id FROM watchlist WHERE profile_id=? ORDER BY added_at DESC,media_id', profile).map(row => row.media_id);
+  }
+  saved(profile: string, ids = this.savedIds(profile)) {
+    return this.resolveMapped(ids, profile, this.mapping(profile), undefined, true);
+  }
+  savedMembers(profile: string, detailId: string, anchor: string) {
+    const map = this.mapping(profile), group = map.get(detailId);
+    if (!group || map.get(anchor) !== group) return undefined;
+    return this.savedIds(profile).filter(id => map.get(id) === group);
+  }
+  changeSaved(profile: string, detailId: string, anchor: string, add: boolean) {
+    const db = this.catalog.db;
+    db.transaction(() => {
+      const members = this.savedMembers(profile, detailId, anchor);
+      if (!members) throw new ApiFailure(409, 'watchlist-group-changed');
+      if (!add) db.run('DELETE FROM watchlist WHERE profile_id=? AND media_id IN (SELECT value FROM json_each(?))', profile, JSON.stringify(members));
+      else if (!members.length) db.run('INSERT INTO watchlist VALUES(?,?,?)', profile, anchor, new Date().toISOString());
     });
   }
   continueWatching(recent: MediaCard[], candidates: Record<string, any>[], profile: string): MediaCard[] {
@@ -149,7 +214,7 @@ export class TitleGroups {
       const group = members.get(key)!.map(row => this.catalog.card(row, profile));
       const rank = (item: MediaCard) => item.provider.lang === 'ko' ? 0 : item.provider.lang === 'all' || item.provider.kind === 'local' ? 1 : 2;
       const representative = group.reduce((best, item) => rank(item) < rank(best) ? item : best);
-      return [{ ...representative, resume: card.resume, progress: card.progress,
+      return [{ ...representative, groupId: mapping.get(card.id), resumeMediaId: card.id, resume: card.resume, progress: card.progress,
         sourceCount: new Set(group.map(item => item.provider.id)).size,
         langs: [...new Set(group.flatMap(item => item.provider.lang ? [item.provider.lang] : []))].sort() }];
     });
@@ -170,6 +235,6 @@ export class TitleGroups {
   candidates(q: string, profile: string) {
     if (!normalize(q)) return [];
     const map = this.mapping(profile);
-    return this.catalog.search(profile, q).groups.flatMap(group => group.items).filter(card => map.has(card.id)).slice(0,40);
+    return this.catalog.search(profile, q, [], 'titles').groups.flatMap(group => group.items).filter(card => map.has(card.id)).slice(0,40);
   }
 }

@@ -64,3 +64,96 @@ test('season poster fallback is deduplicated, cached and shared by card/detail w
     assert.equal(catalog.card(db.get("SELECT * FROM media WHERE id='b'")!,'p').seasonInfo?.label,'시즌 1');
   } finally {tmdb.close();db.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test('shared title requests cannot overwrite catalog data after credential rotation or shutdown', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { Store } = await import('../src/db.js');
+  const { Tmdb } = await import('../src/tmdb.js');
+  const db = new Store('.', new DatabaseSync(':memory:'));
+  const pending: { token: string | null; signal: AbortSignal; reply: (title: string) => void }[] = [];
+  const tmdb = new Tmdb(db, () => {}, { fetch: (url, init) => {
+    assert.equal(new URL(String(url)).pathname, '/3/movie/42');
+    return new Promise(resolve => pending.push({
+      token: new Headers(init?.headers).get('authorization'),
+      signal: init!.signal!,
+      reply: title => resolve(Response.json({ id: 42, title })),
+    }));
+  } });
+  t.after(() => { tmdb.close(); db.close(); });
+  for (const id of ['first', 'second']) {
+    db.run("INSERT INTO media VALUES(?,NULL,?,'movie','{}','2026')", id, id);
+    db.run("INSERT INTO tmdb_links VALUES(?,'movie',42,NULL,'manual',100,?)", id, Date.now());
+  }
+
+  const ensure = () => tmdb.ensure(['first', 'second'], 500);
+  const title = () => JSON.parse(db.get("SELECT card FROM tmdb_titles WHERE kind='movie' AND tmdb_id=42")?.card ?? '{}').title;
+  tmdb.configure({ token: 'fixture-old' });
+  const old = ensure();
+  assert.equal(pending.length, 1);
+  tmdb.configure({ token: 'fixture-new' });
+  assert.equal(pending[0].signal.aborted, true);
+
+  const fresh = ensure();
+  assert.deepEqual(pending.map(request => request.token), ['Bearer fixture-old', 'Bearer fixture-new']);
+  pending[1].reply('Current');
+  await fresh;
+  assert.equal(title(), 'Current');
+  pending[0].reply('Obsolete');
+  await old;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(title(), 'Current');
+
+  db.run('DELETE FROM tmdb_titles');
+  const closing = ensure();
+  assert.equal(pending.length, 3);
+  tmdb.close();
+  assert.equal(pending[2].signal.aborted, true);
+  pending[2].reply('After shutdown');
+  await closing;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(title(), undefined);
+  await assert.rejects(tmdb.search('Closed'), /tmdb-closed/);
+});
+
+test('an interrupted automatic relink cannot start a new match with replacement credentials', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { Store } = await import('../src/db.js');
+  const { Tmdb } = await import('../src/tmdb.js');
+  const db = new Store('.', new DatabaseSync(':memory:'));
+  const tokens: string[] = [];
+  const tmdb = new Tmdb(db, () => {}, { fetch: async (_url, init) => {
+    tokens.push(new Headers(init?.headers).get('authorization')!);
+    if (tokens.length === 1) await new Promise<void>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }));
+    return Response.json({ results: [] });
+  } });
+  t.after(() => { tmdb.close(); db.close(); });
+  db.run("INSERT INTO media VALUES('fixture',NULL,'작품','movie','{}','2026')");
+  tmdb.configure({ token: 'fixture-before' });
+  const pending = tmdb.change('fixture', { action: 'auto' });
+  tmdb.configure({ token: 'fixture-after' });
+  await assert.rejects(pending, /tmdb-closed/);
+  assert.deepEqual(tokens, ['Bearer fixture-before']);
+  assert.equal(db.get("SELECT status FROM tmdb_links WHERE media_id='fixture'"), undefined);
+});
+
+test('later searches run after all six transports miss their deadlines', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { Store } = await import('../src/db.js');
+  const { Tmdb } = await import('../src/tmdb.js');
+  const db = new Store('.', new DatabaseSync(':memory:'));
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 0, 1) });
+  const calls: string[] = [];
+  const tmdb = new Tmdb(db, () => {}, { token: 'fixture', fetch: async url => {
+    const query = new URL(String(url)).searchParams.get('query')!;
+    calls.push(query);
+    return query === 'fresh' ? Response.json({ results: [] }) : new Promise<Response>(() => {});
+  } });
+  t.after(() => { tmdb.close(); db.close(); });
+  const timeouts = Array.from({ length: 6 }, (_, index) => assert.rejects(tmdb.search(String(index)), /tmdb-timeout/));
+  t.mock.timers.tick(8000);
+  await Promise.all(timeouts);
+  const fresh = tmdb.search('fresh');
+  const result = Promise.allSettled([fresh]);
+  assert.equal(calls.at(-1), 'fresh');
+  assert.deepEqual(await result, [{ status: 'fulfilled', value: [] }]);
+});

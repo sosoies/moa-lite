@@ -1,3 +1,4 @@
+import { watchlistUpdates } from './watchlist-updates.js';
 import { RemoteAccess, connectorRpc } from './remote-access.js';
 import { readFile } from 'node:fs/promises';
 import { ImageCache, IMAGE_CACHE_TTL } from './image-cache.js';
@@ -236,7 +237,7 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   });
   app.get('/api/home', { schema: { querystring: object({ type: typeQuery, providers: { type: 'string', maxLength: 4096 }, continueScope: { type: 'string', enum: ['tab', 'all'], default: 'tab' }, titleGrouping: { type: 'string', enum: ['true', 'false'], default: 'true' } }) } }, async req => { let home=catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope);
     const unlinked = [...new Set(home.rows.flatMap(r => r.items.map(c => c.id)))].filter(id => !db.get('SELECT 1 FROM tmdb_links WHERE media_id=?', id));
-    if (tmdb.enabled && unlinked.length) { await tmdb.ensure(unlinked, 1500); home = catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope); } return {...home,rows:home.rows.map(row=>row.kind === 'watchlist' && query(req).titleGrouping !== 'false' ? {...row,items:groups.resolve(row.items.map(c=>c.id),profile(req))} : row)}; });
+    if (tmdb.enabled && unlinked.length) { await tmdb.ensure(unlinked, 1500); home = catalog.home(profile(req), query(req).type, query(req).providers?.split(',').filter(Boolean), query(req).continueScope); } return {...home,rows:home.rows.map(row=>row.kind === 'watchlist' && query(req).titleGrouping !== 'false' ? {...row,items:groups.saved(profile(req),row.items.map(c=>c.id))} : row)}; });
   app.get('/api/media', { schema: { querystring: object({ type: typeQuery, genre: string, provider: string, sort: { type: 'string', enum: ['recent', 'title', 'year'], default: 'recent' }, page: pageQuery }) } }, async req => {
     const q = query(req); let cards = catalog.cards(profile(req), q.type);
     if (q.genre) cards = cards.filter(c => c.genres?.includes(q.genre));
@@ -245,21 +246,40 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
     if (q.sort === 'year') cards.sort((a, b) => (b.year || 0) - (a.year || 0) || a.title.localeCompare(b.title));
     return catalog.page(cards, q.page);
   });
+  app.post('/api/media/popular', { schema: { body: object({ lists: { type: 'array', maxItems: 32, items:
+    object({ sourceId: string, ids: { type: 'array', maxItems: 20, items: string } }, ['sourceId','ids']) } }, ['lists']) } },
+    async req => groups.popular((req.body as { lists: { sourceId: string; ids: string[] }[] }).lists, profile(req)));
   app.post('/api/media/groups/resolve', { schema: { body: object({ids:{type:'array',maxItems:1000,items:string},query:{type:'string',maxLength:500}},['ids']) } }, async req => groups.resolve((req.body as {ids:string[]}).ids,profile(req),(req.body as {query?:string}).query));
   app.get('/api/media/groups/candidates', { schema: {querystring:object({q:{type:'string',maxLength:200,default:''}})} }, async req => groups.candidates(query(req).q,profile(req)));
   app.get('/api/media/:id/group', {schema:{params:idParams()}}, async req => groups.group(params(req).id,profile(req)));
   app.patch('/api/media/:id/group', {schema:{params:idParams(),body:object({action:{type:'string',enum:['merge','separate','reset']},otherId:string},['action'])}}, async req => {
     const b = req.body as {action:string;otherId?:string}; return groups.change(params(req).id,profile(req),b.action,b.otherId);
   });
-  app.get('/api/episodes/:id/context', {schema:{params:idParams()}}, async req=>{const e=db.get('SELECT media_id,season,number FROM episodes WHERE id=?',params(req).id);if(!e)throw new ApiFailure(404,'episode-not-found');return {mediaId:e.media_id,season:e.season,number:e.number};});
+  app.get('/api/episodes/:id/context', {schema:{params:idParams()}}, async req=>{const e=db.get('SELECT media_id,season,number FROM available_episodes WHERE id=?',params(req).id);if(!e)throw new ApiFailure(404,'episode-not-found');return {mediaId:e.media_id,season:e.season,number:e.number};});
   app.get('/api/media/:id/franchise', { schema: { params: idParams() } }, async req => franchises.get(params(req).id, profile(req)));
-  app.get('/api/media/:id', { schema: { params: idParams() } }, async req => { catalog.kids.assert(params(req).id, profile(req)); await sources.detail(params(req).id); await tmdb.ensureDetail(params(req).id, 5000); return catalog.detail(params(req).id, profile(req)); });
+  app.get('/api/media/:id', { schema: { params: idParams() } }, async req => { catalog.kids.assert(params(req).id, profile(req)); const cached = db.get('SELECT 1 FROM source_episode_snapshots WHERE media_id=?', params(req).id); await sources.detail(params(req).id); await tmdb.ensureDetail(params(req).id, cached ? 0 : 5000); return { ...catalog.detail(params(req).id, profile(req)), refreshing: sources.detailRefreshing(params(req).id) }; });
+  app.post('/api/media/:id/refresh', { schema: { params: idParams() } }, async req => {
+    const id = params(req).id, viewer = profile(req);
+    catalog.kids.assert(id, viewer);
+    const errors: string[] = [];
+    try { await sources.detail(id, true); } catch { errors.push('source'); }
+    return { detail: catalog.detail(id, viewer), errors };
+  });
   app.get('/api/metadata/status', async () => ({ tmdb: tmdb.enabled }));
   app.get('/api/media/:id/metadata/search', { schema: { params: idParams(), querystring: object({ q: { ...string } }, ['q']) } }, async req => catalog.kids.candidates(await tmdb.search(query(req).q), profile(req)));
   app.patch('/api/media/:id/metadata', { schema: { params: idParams(), body: object({ action: { type: 'string', enum: ['link', 'off', 'auto'] }, kind: { type: 'string', enum: ['tv', 'movie'] }, tmdbId: { type: 'integer', minimum: 1 }, season: { type: 'integer', minimum: 1, maximum: 200 } }, ['action']) } }, async req => tmdb.change(params(req).id, req.body as any));
   app.get('/api/genres', { schema: { querystring: object({ type: typeQuery }) } }, async req => [...new Set(catalog.cards(profile(req), query(req).type).flatMap(c => c.genres || []))].sort());
   app.get('/api/search', { schema: { querystring: object({ q: { type: 'string', maxLength: 200, default: '' } }) } }, async req => catalog.search(profile(req), query(req).q));
-  app.get('/api/watchlist', async req => groups.resolve(catalog.watchlist(profile(req)).map(c=>c.id),profile(req)));
+  app.get('/api/watchlist', async req => watchlistUpdates(db, groups.saved(profile(req)), profile(req), query(req).sort));
+  const savedGroupSchema = { params: idParams('mediaId'), querystring: object({ savedEdition: string }, ['savedEdition']) };
+  app.get('/api/watchlist/:mediaId/group', { schema: savedGroupSchema }, async req => {
+    const members = groups.savedMembers(profile(req), params(req).mediaId, query(req).savedEdition);
+    return { grouped: Boolean(members), inWatchlist: members ? members.length > 0 : Boolean(db.get('SELECT 1 FROM watchlist WHERE profile_id=? AND media_id=?', profile(req), params(req).mediaId)) };
+  });
+  app.route({ method: ['PUT', 'DELETE'], url: '/api/watchlist/:mediaId/group', schema: savedGroupSchema, handler: async (req, reply) => {
+    groups.changeSaved(profile(req), params(req).mediaId, query(req).savedEdition, req.method === 'PUT');
+    return reply.code(204).send();
+  } });
   app.put('/api/watchlist/:mediaId', { schema: { params: idParams('mediaId') } }, async (req, reply) => {
     const id = params(req).mediaId; if (!db.get('SELECT id FROM media WHERE id=?', id)) throw new ApiFailure(404, 'media-not-found');
     db.run('INSERT OR IGNORE INTO watchlist VALUES(?,?,?)', profile(req), id, now()); return reply.code(204).send();
@@ -370,8 +390,9 @@ export async function buildApp(overrides: Partial<Config> = {}, logger = true, s
   });
   app.post('/api/playback', { schema: { body: object({ episodeId: string, capabilities: object({ h264: { type: 'boolean' }, hevc: { type: 'boolean' }, av1: { type: 'boolean' }, vp9: { type: 'boolean' }, audioCodecs: { type: 'array', items: { type: 'string', maxLength: 32 }, maxItems: 32 }, maxHeight: { type: 'integer', minimum: 2 } }, ['h264', 'hevc', 'av1']), audioTrackId: string, streamId: string, startPosition: { type: 'number', minimum: 0 } }, ['episodeId', 'capabilities']) } }, async req => {
     const body = req.body as { episodeId: string; capabilities: ClientCapabilities; audioTrackId?: string; streamId?: string; startPosition?: number };
-    const episode = db.get('SELECT media_id FROM episodes WHERE id=?', body.episodeId);
-    if (episode) catalog.kids.assert(episode.media_id, profile(req));
+    const episode = db.get('SELECT media_id FROM available_episodes WHERE id=?', body.episodeId);
+    if (!episode) throw new ApiFailure(404, 'episode-not-found');
+    catalog.kids.assert(episode.media_id, profile(req));
     const result = sources.remoteEpisode(body.episodeId)
       ? await remotePlayback.create(profile(req), body.episodeId, body.startPosition, body.streamId)
       : await playback.create(profile(req), body.episodeId, body.capabilities, body.audioTrackId, body.startPosition);

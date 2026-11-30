@@ -1,4 +1,5 @@
 import type { SubtitleTrack } from '@moa/shared';
+import { importedTrack } from './subtitle-file-cache';
 import { currentProfileId } from '../lib/api';
 
 export const SUBTITLE_FILES = '.srt,.vtt,.vvt,.ass,.ssa,.smi,.sami,.zip,.7z,.rar';
@@ -6,7 +7,8 @@ export const SUBTITLE_FILES = '.srt,.vtt,.vvt,.ass,.ssa,.smi,.sami,.zip,.7z,.rar
 export async function importSubtitleFile(file: File, signal: AbortSignal): Promise<SubtitleTrack[]> {
   if (file.size > 10 * 1024 * 1024) throw new Error('자막 파일은 10MB 이하로 선택해 주세요.');
   if (!SUBTITLE_FILES.split(',').some(ext => file.name.toLowerCase().endsWith(ext))) throw new Error('SRT·VTT·ASS·SMI·ZIP·7z·RAR 파일을 선택해 주세요.');
-  const profile = currentProfileId();
+  const profile = currentProfileId(), account = localStorage.getItem('moa-lite.account');
+  const sameViewer = () => currentProfileId() === profile && localStorage.getItem('moa-lite.account') === account;
   const bytes = new Uint8Array(await file.arrayBuffer());
   signal.throwIfAborted();
   const worker = new Worker('/runtime/subtitle-import-worker.js');
@@ -25,8 +27,15 @@ export async function importSubtitleFile(file: File, signal: AbortSignal): Promi
       worker.postMessage({ filename: file.name, bytes }, [bytes.buffer]);
     });
     signal.throwIfAborted();
-    if (currentProfileId() !== profile) throw new DOMException('프로필이 변경되었어요.', 'AbortError');
-    return files.map(file => ({ id: 'upload-' + crypto.randomUUID(), label: file.filename, format: file.format, source: 'upload',
-      url: URL.createObjectURL(new Blob([file.content], { type: file.format === 'ass' ? 'text/x-ssa' : 'text/vtt' })) }));
+    if (!sameViewer()) throw new DOMException('프로필이 변경되었어요.', 'AbortError');
+    const ids = await Promise.all(files.map(async file => {
+      const content = new TextEncoder().encode(JSON.stringify([file.format, file.content]));
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', content));
+      return 'upload:' + Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+    }));
+    signal.throwIfAborted();
+    if (!sameViewer()) throw new DOMException('프로필이 변경되었어요.', 'AbortError');
+    return files.map((file, i) => importedTrack(file.filename, file.format, ids[i],
+      new Blob([file.content], { type: file.format === 'ass' ? 'text/x-ssa' : 'text/vtt' })));
   } finally { worker.terminate(); }
 }

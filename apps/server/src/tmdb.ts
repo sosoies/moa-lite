@@ -1,3 +1,4 @@
+import { TmdbScheduler, type TmdbPriority, type TmdbWork } from './tmdb-scheduler.js';
 import { parseSeasonInfo } from './season-info.js';
 import { parseSeason } from '@moa/subtitles-ko';
 import type { MediaCard, MediaDetail, MetadataCandidate, MetadataKind, MetadataLink, Person } from '@moa/shared';
@@ -108,15 +109,19 @@ export class Tmdb {
     if (Object.keys(value).length !== 1 || value.clear !== undefined && value.clear !== true) throw new ApiFailure(400, 'invalid-request');
     this.db.run("INSERT OR REPLACE INTO admin_settings VALUES('tmdb',?)", JSON.stringify(value.clear ? {} : value));
     this.reload();
+    this.scheduler.close();
+    this.scheduler = new TmdbScheduler();
+    this.revision++;
+    this.inflight.clear();
+    this.seasonRequests.clear();
     return this.status();
   }
   private token?: string;
   private key?: string;
-  private active = 0;
-  private waiting: Array<() => void> = [];
-  private inflight = new Map<string, Promise<void>>();
-  private refreshing = new Set<string>();
-  private seasonRequests = new Map<string, Promise<void>>();
+  private scheduler = new TmdbScheduler();
+  private revision = 0;
+  private inflight = new Map<string, { promise: Promise<void>; context: TmdbWork }>();
+  private seasonRequests = new Map<string, { promise: Promise<void>; context: TmdbWork }>();
   private abort = new AbortController();
   constructor(private db: Store, private log: (value: Record<string, unknown>) => void, options: { token?: string; key?: string; fetch?: typeof fetch } = { token: process.env.MOA_TMDB_TOKEN, key: process.env.MOA_TMDB_API_KEY }) {
     this.environment = { token: options.token?.trim() || undefined, key: options.key?.trim() || undefined };
@@ -124,34 +129,33 @@ export class Tmdb {
     if (options.fetch) this.fetcher = options.fetch;
   }
   private fetcher: typeof fetch = (input, init) => fetch(input, init);
-  private async slot() {
-    if (this.active >= 6) await new Promise<void>(resolve => this.waiting.push(resolve));
-    this.active++;
+  private work(priority: TmdbPriority = 'foreground'): TmdbWork {
+    return { priority, revision: this.revision };
   }
-  private release() { this.active--; this.waiting.shift()?.(); }
-  private async get(pathname: string, params: Record<string, string> = {}): Promise<any> {
+  private current(context: TmdbWork) {
+    return context.revision === this.revision && !this.abort.signal.aborted;
+  }
+  private async get(pathname: string, params: Record<string, string>, context = this.work()): Promise<any> {
+    if (!this.current(context)) throw new Error('tmdb-closed');
     const url = new URL(API + pathname);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    const key = url.pathname + url.search;
     if (!this.token && this.key) url.searchParams.set('api_key', this.key);
-    await this.slot();
-    try {
-      for (let attempt = 0; ; attempt++) {
-        const res = await this.fetcher(url, { headers: { accept: 'application/json', ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, signal: AbortSignal.any([AbortSignal.timeout(8000), this.abort.signal]) });
-        if (res.status === 429 && attempt < 2) { await sleep(1000 * (attempt + 1)); continue; }
-        if (res.status === 404) return null;
-        if (!res.ok) throw new Error(`tmdb-${res.status}`);
-        return await res.json();
-      }
-    } finally { this.release(); }
+    const headers = { accept: 'application/json', ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) };
+    const value = await this.scheduler.request(key, context, signal => this.fetcher(url, { headers, signal }));
+    if (!this.current(context)) throw new Error('tmdb-closed');
+    return value;
   }
 
   /** Link titles in the background; resolves when done or after the budget, whichever is first. */
-  ensure(ids: string[], budgetMs: number): Promise<void> {
+  ensure(ids: string[], budgetMs: number, priority: TmdbPriority = 'foreground'): Promise<void> {
     if (!this.enabled || !ids.length) return Promise.resolve();
     const work = Promise.allSettled([...new Set(ids)].map(async id => {
-      await this.link(id);
+      const context = this.work(priority);
+      await this.link(id, context);
+      if (!this.current(context)) return;
       const row = linked(this.db,id);
-      if (row?.kind === 'tv' && row.season != null && !JSON.parse(row.card).seasons?.[row.season]?.poster) await this.season(row.tmdb_id,row.season);
+      if (row?.kind === 'tv' && row.season != null && !JSON.parse(row.card).seasons?.[row.season]?.poster) await this.season(row.tmdb_id,row.season,context);
     })).then(() => {});
     return budgetMs > 0 ? Promise.race([work, sleep(budgetMs)]) : Promise.resolve();
   }
@@ -159,35 +163,40 @@ export class Tmdb {
   async ensureDetail(id: string, budgetMs: number) {
     if (!this.enabled) return;
     const work = (async () => {
-      await this.link(id);
+      const context = this.work();
+      await this.link(id, context);
+      if (!this.current(context)) return;
       const link = this.db.get("SELECT * FROM tmdb_links WHERE media_id=? AND status IN ('auto','manual') AND kind='tv'", id);
       if (!link) return;
       const remote = Boolean(this.db.get('SELECT 1 FROM source_media WHERE media_id=?', id));
       const seasons = remote && link.season != null ? [link.season] : this.db.all('SELECT DISTINCT season FROM episodes WHERE media_id=?', id).map(r => r.season as number);
-      await Promise.allSettled([...new Set(seasons.length ? seasons : [1])].slice(0, 6).map(n => this.season(link.tmdb_id, n)));
+      await Promise.allSettled([...new Set(seasons.length ? seasons : [1])].slice(0, 6).map(n => this.season(link.tmdb_id, n, context)));
     })().catch(error => this.log({ event: 'tmdb-detail-error', id, error: String(error) }));
     await Promise.race([work, sleep(budgetMs)]);
   }
-  private link(id: string): Promise<void> {
+  private link(id: string, context = this.work()): Promise<void> {
     const running = this.inflight.get(id);
-    if (running) return running;
+    if (running) {
+      if (context.priority === 'foreground') running.context.priority = 'foreground';
+      return running.promise;
+    }
     const row = this.db.get('SELECT * FROM tmdb_links WHERE media_id=?', id);
     const retry = row && foreignSource(this.db, id).foreign && (row.status === 'none' || row.status === 'auto' && row.score < 100) && (this.db.get('SELECT version FROM tmdb_match_versions WHERE media_id=?', id)?.version || 0) < MATCH_VERSION;
     if (!retry && (row?.status === 'off' || row?.status === 'none' && row.checked_at > Date.now() - MISS_TTL)) return Promise.resolve();
     if (!retry && row && ['auto', 'manual'].includes(row.status)) {
       const title = this.db.get('SELECT fetched_at FROM tmdb_titles WHERE kind=? AND tmdb_id=?', row.kind, row.tmdb_id);
       if (title && title.fetched_at > Date.now() - TITLE_TTL) return Promise.resolve();
-      if (title) { void this.title(row.kind, row.tmdb_id).catch(() => {}); return Promise.resolve(); }
+      if (title) { void this.title(row.kind, row.tmdb_id, this.work('background')).catch(() => {}); return Promise.resolve(); }
     }
-    const work = (!retry && row && ['auto', 'manual'].includes(row.status) ? this.title(row.kind, row.tmdb_id).then(() => {}) : this.match(id))
+    const work = (!retry && row && ['auto', 'manual'].includes(row.status) ? this.title(row.kind, row.tmdb_id, context).then(() => {}) : this.match(id, context))
       .catch(error => this.log({ event: 'tmdb-match-error', id, error: String(error) }))
-      .finally(() => this.inflight.delete(id));
-    this.inflight.set(id, work);
+      .finally(() => { if (this.inflight.get(id)?.promise === work) this.inflight.delete(id); });
+    this.inflight.set(id, { promise: work, context });
     return work;
   }
-  private async match(id: string) {
+  private async match(id: string, context: TmdbWork) {
     const previous = JSON.stringify(this.db.get('SELECT * FROM tmdb_links WHERE media_id=?',id));
-    const unchanged = () => Boolean(this.db.get('SELECT 1 FROM media WHERE id=?', id)) && previous === JSON.stringify(this.db.get('SELECT * FROM tmdb_links WHERE media_id=?',id));
+    const unchanged = () => this.current(context) && Boolean(this.db.get('SELECT 1 FROM media WHERE id=?', id)) && previous === JSON.stringify(this.db.get('SELECT * FROM tmdb_links WHERE media_id=?',id));
     const media = this.db.get('SELECT title,type,metadata FROM media WHERE id=?', id);
     if (!media) return;
     const meta = JSON.parse(media.metadata);
@@ -201,7 +210,7 @@ export class Tmdb {
     let best: { result: SearchResult; score: number; season?: number } | undefined;
     for (const target of terms.targets.slice(0, 4)) {
       for (const language of english ? ['ko-KR', 'en-US'] : ['ko-KR']) {
-        const page = await this.get('/search/multi', { query: target.text, language, include_adult: 'false' });
+        const page = await this.get('/search/multi', { query: target.text, language, include_adult: 'false' }, context);
         for (const result of (page?.results || []) as SearchResult[]) {
           if (!['tv', 'movie'].includes(result.media_type || '')) continue;
           const { score, season } = scoreResult(result, terms.targets, expected);
@@ -216,16 +225,17 @@ export class Tmdb {
       this.db.run('INSERT OR REPLACE INTO tmdb_match_versions VALUES(?,?)', id, MATCH_VERSION);
       return;
     }
-    const kind = best.result.media_type as MetadataKind, info = await this.title(kind, best.result.id);
+    const kind = best.result.media_type as MetadataKind, info = await this.title(kind, best.result.id, context);
     if (!info || !unchanged()) return;
     const wanted = best.season ?? (/\bfinal\s+season\b/i.test(media.title) ? Math.max(0, ...Object.keys(info.seasons || {}).map(Number)) : undefined);
     const season = kind === 'tv' && wanted && info.seasons?.[wanted] ? wanted : null;
     this.db.run("INSERT OR REPLACE INTO tmdb_links(media_id,kind,tmdb_id,season,status,score,checked_at) VALUES(?,?,?,?,'auto',?,?)", id, kind, best.result.id, season, Math.round(best.score), Date.now());
     this.db.run('INSERT OR REPLACE INTO tmdb_match_versions VALUES(?,?)', id, MATCH_VERSION);
   }
-  private async title(kind: MetadataKind, tmdbId: number): Promise<CardInfo | null> {
+  private async title(kind: MetadataKind, tmdbId: number, context = this.work()): Promise<CardInfo | null> {
     const append = kind === 'tv' ? 'aggregate_credits,images,videos,recommendations,content_ratings' : 'credits,images,videos,recommendations,release_dates';
-    const d = await this.get(`/${kind}/${tmdbId}`, { language: 'ko-KR', append_to_response: append, include_image_language: 'ko,en,null', include_video_language: 'ko,en' });
+    const d = await this.get(`/${kind}/${tmdbId}`, { language: 'ko-KR', append_to_response: append, include_image_language: 'ko,en,null', include_video_language: 'ko,en' }, context);
+    if (!this.current(context)) throw new Error('tmdb-closed');
     if (!d) return null;
     const logos: any[] = d.images?.logos || [];
     const pickLogo = (lang: string) => logos.filter(l => l.iso_639_1 === lang).sort((a, b) => b.vote_average - a.vote_average)[0];
@@ -258,16 +268,24 @@ export class Tmdb {
     this.db.run('INSERT OR REPLACE INTO tmdb_titles VALUES(?,?,?,?,?)', kind, tmdbId, JSON.stringify(card), JSON.stringify(detail), Date.now());
     return card;
   }
-  private season(tvId: number, number: number): Promise<void> {
+  private season(tvId: number, number: number, context: TmdbWork): Promise<void> {
     const key = `${tvId}:${number}`;
-    const running = this.seasonRequests.get(key); if (running) return running;
-    const work = this.fetchSeason(tvId,number).finally(()=>this.seasonRequests.delete(key));
-    this.seasonRequests.set(key,work); return work;
+    const running = this.seasonRequests.get(key);
+    if (running) {
+      if (context.priority === 'foreground') running.context.priority = 'foreground';
+      return running.promise;
+    }
+    const work = this.fetchSeason(tvId, number, context).finally(() => {
+      if (this.seasonRequests.get(key)?.promise === work) this.seasonRequests.delete(key);
+    });
+    this.seasonRequests.set(key, { promise: work, context });
+    return work;
   }
-  private async fetchSeason(tvId: number, number: number) {
+  private async fetchSeason(tvId: number, number: number, context: TmdbWork) {
     const cached = this.db.get('SELECT fetched_at FROM tmdb_seasons WHERE tmdb_id=? AND season=?', tvId, number);
     if (cached && cached.fetched_at > Date.now() - TITLE_TTL) return;
-    const d = await this.get(`/tv/${tvId}/season/${number}`, { language: 'ko-KR' });
+    const d = await this.get(`/tv/${tvId}/season/${number}`, { language: 'ko-KR' }, context);
+    if (!this.current(context)) return;
     if (d?.poster_path) {
       const row = this.db.get("SELECT card FROM tmdb_titles WHERE kind='tv' AND tmdb_id=?", tvId);
       if (row) {
@@ -287,20 +305,24 @@ export class Tmdb {
   }
   async change(id: string, body: { action: 'link' | 'off' | 'auto'; kind?: MetadataKind; tmdbId?: number; season?: number }): Promise<MetadataLink> {
     if (!this.enabled) throw new ApiFailure(409, 'metadata-unavailable');
+    const context = this.work();
     const media = this.db.get('SELECT title FROM media WHERE id=?', id);
     if (!media) throw new ApiFailure(404, 'media-not-found');
     if (body.action === 'off') this.db.run("INSERT OR REPLACE INTO tmdb_links(media_id,status,checked_at) VALUES(?,'off',?)", id, Date.now());
-    else if (body.action === 'auto') { this.db.run('DELETE FROM tmdb_links WHERE media_id=?', id); await this.link(id); }
+    else if (body.action === 'auto') { this.db.run('DELETE FROM tmdb_links WHERE media_id=?', id); await this.link(id, context); }
     else {
       if (!body.kind || !body.tmdbId) throw new ApiFailure(400, 'invalid-request');
-      const info = await this.title(body.kind, body.tmdbId);
+      const info = await this.title(body.kind, body.tmdbId, context);
+      if (!this.current(context)) throw new Error('tmdb-closed');
       if (!info) throw new ApiFailure(404, 'metadata-not-found');
       if (!this.db.get('SELECT 1 FROM media WHERE id=?', id)) throw new ApiFailure(404, 'media-not-found');
       const wanted = body.season ?? searchTerms(this.db.displayTitle(id, media.title)).season;
       const season = body.kind === 'tv' && wanted && info.seasons?.[wanted] ? wanted : null;
       this.db.run("INSERT OR REPLACE INTO tmdb_links(media_id,kind,tmdb_id,season,status,score,checked_at) VALUES(?,?,?,?,'manual',100,?)", id, body.kind, body.tmdbId, season, Date.now());
     }
+    if (!this.current(context)) throw new Error('tmdb-closed');
     await this.ensureDetail(id, 6000);
+    if (!this.current(context)) throw new Error('tmdb-closed');
     return linkInfo(this.db, id, true);
   }
   /** Fill in titles that have never been checked, a few at a time. */
@@ -315,9 +337,10 @@ export class Tmdb {
       AND (l.status='none' OR l.status='auto' AND l.score<100) AND COALESCE(v.version,0)<${MATCH_VERSION})` : '';
     const rows = this.db.all(`SELECT id FROM media m WHERE json_extract(metadata,'$.live') IS NOT 1
       AND (NOT EXISTS(SELECT 1 FROM tmdb_links l WHERE l.media_id=m.id) ${foreignRetry}) ORDER BY added_at DESC LIMIT 2000`);
-    for (let i = 0; i < rows.length && !this.abort.signal.aborted; i += 6) await Promise.allSettled(rows.slice(i, i + 6).map(r => this.link(r.id)));
+    const context = this.work('background');
+    for (let i = 0; i < rows.length && this.current(context); i += 6) await Promise.allSettled(rows.slice(i, i + 6).map(r => this.link(r.id, this.work('background'))));
   }
-  close() { this.abort.abort(); }
+  close() { this.abort.abort(); this.scheduler.close(); }
 }
 
 function candidate(r: SearchResult, fallback: MetadataKind): MetadataCandidate {

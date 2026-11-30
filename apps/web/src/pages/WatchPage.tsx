@@ -4,11 +4,14 @@ import { mergePlaybackMarkers } from '../player/skip-markers';
 import { SubtitleStyleControls } from '../components/SubtitleStyleControls';
 import { documentPipSupported, useDocumentPip } from "../player/document-pip";
 import { createPortal } from "react-dom";
+import { cachedUpload, cacheSelectedUpload } from '../player/subtitle-file-cache';
 import { importSubtitleFile, SUBTITLE_FILES } from '../player/subtitle-files';
 import { preparePlayback, retirePlayback } from '../player/session-lifecycle';
-import { subtitlesOffForTitle, rememberSubtitlesOff, subtitleOffsetForEpisode, rememberSubtitleOffset, subtitlePreference, rememberSubtitle, restoreSubtitle } from "../player/subtitle-preference";
+import { subtitlesOffForTitle, rememberSubtitlesOff, subtitleOffsetForEpisode, rememberSubtitleOffset, subtitlePreference, rememberSubtitle, restoreSubtitle, publishSubtitleChoice } from "../player/subtitle-preference";
 import { enterFullscreen } from "../lib/playback-fullscreen";
-import { useDevicePrefs, setDevicePref } from "../lib/device-prefs";
+import { sampleResumeSeconds, storeResumeScene } from '../player/resume-scene';
+import { SeekPreview } from '../player/SeekPreview';
+import { devicePrefs, useDevicePrefs, setDevicePref } from "../lib/device-prefs";
 import { isRemoteMode, type RemotePlayerEvent } from "../lib/remote";
 import { PlaybackSources } from '../components/PlaybackSources';
 import {
@@ -18,6 +21,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
+import { keyboardShortcutKey, playerShortcutLabel, type PlayerShortcutAction } from "@moa/shared";
 import type { OnlineSubtitleQuery, OnlineSubtitleSearch, PlaybackSession, SubtitleTrack } from "@moa/shared";
 import { useMe, useMedia, useSettings, useSaveSettings } from "../api/queries";
 import { cancelTranslationJob, coveredUntil, isTranslationTrack, savedTranslations, translationModeOf, untranslatedGap, useTranslationConfig, type TranslatedRange, type TranslationJob } from "../api/translation";
@@ -30,7 +34,7 @@ import { trackName } from "../player/track-name";
 import { Stepper } from "../player/Stepper";
 import { Artwork } from "../components/Artwork";
 import { Button, ProgressBar, Spinner } from "../components/ui";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, currentProfileId } from "../lib/api";
 
 const KIDS_RESTRICTED = "어린이 프로필에서는 볼 수 없는 작품이에요";
 import { clock, cx, episodeTitle } from "../lib/format";
@@ -41,6 +45,11 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const NEXT_IDLE_MS = 3000;
 const HIDE_AFTER = 2600;
 const VOLUME_KEY = "moa.volume";
+const LAST_VOLUME_KEY = "moa.lastAudibleVolume";
+function savedVolume(key: string) {
+  const value = Number(localStorage.getItem(key) ?? 1);
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? value : 1;
+}
 /** Longest a newer translation revision waits for a quiet moment (no translated cue on screen). */
 const REVISION_MAX_WAIT = 45_000;
 
@@ -117,6 +126,9 @@ export function WatchPage() {
   useNoPageZoom();
   const { episodeId = "" } = useParams();
   const fullscreenHost = useRef<HTMLDivElement>(null);
+  const profile = currentProfileId();
+  const [speedChoice, setSpeedChoice] = useState<{ profile: string | null; rate: number }>();
+  const speed = speedChoice?.profile === profile ? speedChoice.rate : 1;
   const [carry, setCarry] = useState<SubtitleCarry | null>(null);
   const uploadUrls = useRef(new Set<string>());
   useEffect(() => () => { for (const url of uploadUrls.current) URL.revokeObjectURL(url); uploadUrls.current.clear(); }, []);
@@ -125,15 +137,17 @@ export function WatchPage() {
   useLayoutEffect(() => { if (slot.ownerDocument === document) fullscreenHost.current?.append(slot); }, [slot]);
   const pip = useDocumentPip(slot, fullscreenHost);
   // The fullscreen target survives episode changes; only playback state resets.
-  return <div className="watch-fullscreen-host" ref={fullscreenHost}>{createPortal(<WatchPlayer key={episodeId} episodeId={episodeId} fullscreenHost={fullscreenHost} pip={pip} carry={carry?.episodeId === episodeId ? carry : null} onCarry={setCarry} uploadUrls={uploadUrls} />, slot)}</div>;
+  return <div className="watch-fullscreen-host" ref={fullscreenHost}>{createPortal(<WatchPlayer key={episodeId} episodeId={episodeId} speed={speed} onSpeed={rate => setSpeedChoice({ profile, rate })} fullscreenHost={fullscreenHost} pip={pip} carry={carry?.episodeId === episodeId ? carry : null} onCarry={setCarry} uploadUrls={uploadUrls} />, slot)}</div>;
 }
 
-function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCarry, uploadUrls }: { carry: SubtitleCarry | null; onCarry: (carry: SubtitleCarry | null) => void; uploadUrls: RefObject<Set<string>>; episodeId: string; fullscreenHost: RefObject<HTMLDivElement | null>; pip: ReturnType<typeof useDocumentPip> }) {
+function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentPip, carry, onCarry, uploadUrls }: { speed: number; onSpeed: (rate: number) => void; carry: SubtitleCarry | null; onCarry: (carry: SubtitleCarry | null) => void; uploadUrls: RefObject<Set<string>>; episodeId: string; fullscreenHost: RefObject<HTMLDivElement | null>; pip: ReturnType<typeof useDocumentPip> }) {
   const pipWindow = documentPip.pipWindow;
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const client = useQueryClient();
   const settings = useSettings().data;
+  const owner = useMe().data?.id;
+  const [viewingProfile] = useState(currentProfileId);
   const t = params.get("t");
   const { retry, session, error: sessionError, switchAudio, audioTrackId, switchStream, advanceStream, compatible, switchCompatibility } = useSession(episodeId, t === null ? null : Number(t));
   const media = useMedia(session?.mediaId ?? "");
@@ -163,9 +177,8 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const [mediaDuration, setMediaDuration] = useState<{ sessionId: string; seconds: number }>();
   const duration = mediaDuration?.sessionId === session?.sessionId ? mediaDuration?.seconds ?? 0 : 0;
   const [buffered, setBuffered] = useState(0);
-  const [volume, setVolume] = useState(() => Number(localStorage.getItem(VOLUME_KEY) ?? 1));
+  const [volume, setVolume] = useState(() => savedVolume(VOLUME_KEY));
   const [muted, setMuted] = useState(false);
-  const [speed, setSpeed] = useState(1);
   const [chrome, setChrome] = useState(true);
   const [panel, setPanelState] = useState<Panel>(null);
   const [subsView, setSubsView] = useState<"main" | "style" | "search" | "translate">("main");
@@ -184,6 +197,10 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const [countdown, setCountdown] = useState<number | null>(null);
   const [flash, setFlash] = useState<{ key: number; side: "left" | "right" | "center"; label: string } | null>(null);
   const prefs = useDevicePrefs();
+  const shortcutLabel = (action: PlayerShortcutAction, label: string) => {
+    const key = playerShortcutLabel(prefs.playerShortcuts[action]);
+    return key ? `${label} (${key})` : label;
+  };
   const step = prefs.seekStep;
   const [boost, setBoost] = useState(false);
   const [ended, setEnded] = useState(false);
@@ -238,14 +255,23 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const titleLine = session ? [session.mediaTitle, session.episodeLabel && `${session.episodeLabel}${session.episodeTitle ? ` ${episodeTitle(session.episodeTitle)}` : ""}`].filter(Boolean) : [];
 
   /* ---------- progress ---------- */
+  const sampler = useRef<{ id: string; frames: ReturnType<typeof sampleResumeSeconds> } | null>(null);
+  const ownerRef = useRef(owner);
+  ownerRef.current = owner;
   const saveProgress = useCallback((keepalive = false, v = video.current) => {
     if (!session || session.live || !v || !Number.isFinite(v.duration) || !v.duration || v.currentTime < 1) return;
-    lastSaved.current = v.currentTime;
-    void api("/progress", { method: "POST", body: { episodeId: session.episodeId, position: v.currentTime, duration: v.duration || session.duration }, keepalive }).then(() => {
+    const position = v.currentTime, account = ownerRef.current;
+    const frame = (keepalive || v.paused) && sampler.current?.id === session.sessionId && devicePrefs().showResumeScene
+      ? sampler.current.frames.sceneFor(position) : undefined;
+    lastSaved.current = position;
+    void api<import("@moa/shared").EpisodeProgress>("/progress", { method: "POST", body: { episodeId: session.episodeId, position: v.currentTime, duration: v.duration || session.duration, ...(session.continueVisibility && { continueVisibility: session.continueVisibility }) }, keepalive }).then(saved => {
+      if (frame && account && viewingProfile && account === ownerRef.current && viewingProfile === currentProfileId()
+        && devicePrefs().showResumeScene && !saved?.completed && saved?.updatedAt)
+        storeResumeScene(account, viewingProfile, session.mediaId, session.episodeId, saved.updatedAt, saved.position, frame);
       for (const queryKey of [["home"], ["history"], ["media", session.mediaId]])
         void client.invalidateQueries({ queryKey, refetchType: keepalive ? "active" : "none" });
     }).catch(() => {});
-  }, [session, client]);
+  }, [session, client, viewingProfile]);
 
   /* ---------- attach ---------- */
   useEffect(() => {
@@ -278,13 +304,14 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     };
     failPlayback.current = onFailure;
     setLevels([]); setLevel(-1);
+    v.volume = volume;
+    v.defaultPlaybackRate = session.live ? 1 : speed;
+    v.playbackRate = v.defaultPlaybackRate;
     attach(v, session, start, onFailure, defaultHeightRef.current).then(handle => {
       if (disposed) { handle.destroy(); return; }
       engine.current = handle;
       handle.setPreferredHeight(defaultHeightRef.current);
       setLevels(handle.levels()); setLevel(handle.level());
-      v.volume = volume;
-      v.playbackRate = speed;
       const shouldPlay = resumePlaying.current !== false; resumePlaying.current = null;
       if (shouldPlay) v.play().catch(() => setPlaying(false)); else setPlaying(false);
     }).catch(() => { if(!disposed) onFailure("이 영상을 재생하지 못했습니다."); });
@@ -332,13 +359,32 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     if (!session || !settings || initializedSubtitles.current === session) return;
     initializedSubtitles.current = session;
     const remembered = subtitlePreference(episodeId);
-    if (remembered !== undefined) {
+    const portable = session.subtitleChoiceId;
+    if (portable !== undefined || remembered !== undefined) {
       subtitleChoice.current ||= 1;
-      if (remembered === null) { setSubtitle(null); return; }
+      if (portable === 'off' || (!portable && remembered === null)) {
+        setSubtitle(null);
+        if (!portable) publishSubtitleChoice(episodeId, null, true);
+        return;
+      }
       const controller = new AbortController(), choice = subtitleChoice.current;
-      void restoreSubtitle(episodeId, [...session.subtitles, ...extraSubs], remembered, controller.signal).then(track => {
-        if (controller.signal.aborted || choice !== subtitleChoice.current) return;
-        if (track) setExtraSubs(list => [...list.filter(item => item.id !== track.id), track]);
+      const tracks = [...session.subtitles, ...extraSubs];
+      const selected = portable && tracks.find(track => track.choiceId === portable);
+      const localFile = portable ?? remembered?.choiceId;
+      const useFile = !selected && localFile?.startsWith('upload:');
+      const restore = selected ? Promise.resolve(selected) : useFile ? cachedUpload(localFile!, controller.signal)
+        : remembered && (!portable || portable === remembered.choiceId)
+          ? restoreSubtitle(episodeId, tracks, remembered, controller.signal) : Promise.resolve(null);
+      void restore.then(track => {
+        if (controller.signal.aborted || choice !== subtitleChoice.current) {
+          if (useFile && track) URL.revokeObjectURL(track.url);
+          return;
+        }
+        if (useFile && track) uploadUrls.current.add(track.url);
+        if (track) {
+          setExtraSubs(list => [...list.filter(item => item.id !== track.id), track]);
+          if (!portable && !remembered?.automatic) publishSubtitleChoice(episodeId, track, true);
+        }
         setSubtitle(track);
         setNotice(track ? null : "이전에 사용한 자막이 없어졌어요. 다른 자막을 선택해 주세요.");
       }).catch(() => { if (!controller.signal.aborted && choice === subtitleChoice.current) setNotice("이전에 사용한 자막을 불러오지 못했어요. 다시 선택해 주세요."); });
@@ -428,7 +474,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
       if (controller.signal.aborted || subtitleChoice.current !== choice) return;
       setExtraSubs(list => [...list.filter(item => item.id !== track.id), track]);
       setSubtitle(track);
-      rememberSubtitle(session.episodeId, track);
+      rememberSubtitle(session.episodeId, track, undefined, quiet);
       if (!quiet) rememberSubtitlesOff(session.mediaId, false);
       const who = track.provenance?.creatorName ?? result.candidates.find(item => item.id === candidateId)?.creatorName;
       setNotice(quiet ? `${who ? `${who} 님의 ` : ""}한국어 자막을 찾아 적용했어요` : null);
@@ -465,6 +511,14 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   /* ---------- AI translation ---------- */
   const translationConfig = useTranslationConfig().data;
   const translationEnabled = Boolean(translationConfig?.configured && translationConfig.enabled);
+  useEffect(() => {
+    const element = video.current;
+    if (!session || session.live || !owner || !viewingProfile || !prefs.showResumeScene || !element) return;
+    const frames = sampleResumeSeconds(element);
+    sampler.current = {id:session.sessionId,frames};
+    return () => { frames.stop(); sampler.current = null; };
+  }, [session, owner, viewingProfile, prefs.showResumeScene]);
+
   const admin = useMe().data?.role === "admin";
   // Choice counter when a translation started; null for a job resumed from an earlier visit, -1 once the viewer moved on.
   const translationChoice = useRef<number | null>(null);
@@ -472,7 +526,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const liveShown = useRef<{ id: string; ranges: TranslatedRange[] } | null>(null);
   const pendingRevision = useRef<{ track: SubtitleTrack; ranges: TranslatedRange[]; since: number } | null>(null);
   const showTranslated = (track: SubtitleTrack) => {
-    if (session) { rememberSubtitlesOff(session.mediaId, false); rememberSubtitle(session.episodeId, track); }
+    if (session) { rememberSubtitlesOff(session.mediaId, false); rememberSubtitle(session.episodeId, track, undefined, autoJob); }
     applyAbort.current?.abort();
     setSubtitle(track);
   };
@@ -597,6 +651,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const translatingHere = showingLive && !live && untranslatedGap(liveJob!.translatedRanges, time, total);
 
   const chooseSubtitle = (track: SubtitleTrack | null) => {
+    if (track?.source === "upload") cacheSelectedUpload(track);
     if (session) { rememberSubtitlesOff(session.mediaId, !track); rememberSubtitle(session.episodeId, track); }
     subtitleChoice.current++;
     applyAbort.current?.abort();
@@ -648,6 +703,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     setSubOffset(next); subOffsetRef.current = next;
     subs.current?.setOffset(next);
     if (session) rememberSubtitleOffset(episodeId, next);
+    return next;
   };
   // Timing belongs to this episode and device, never to the next release.
   useEffect(() => {
@@ -670,11 +726,12 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   }, [saveProgress]);
 
   /* ---------- chrome visibility ---------- */
+  const seekHeld = useRef(false);
   const poke = useCallback(() => {
     setChrome(true);
     window.clearTimeout(hideTimer.current);
     hideTimer.current = window.setTimeout(() => {
-      if (!video.current?.paused && !root.current?.querySelector(".player-panel") && !choosingNext()) {
+      if (!video.current?.paused && !seekHeld.current && !root.current?.querySelector(".player-panel") && !choosingNext()) {
         if (isRemoteMode() && root.current?.contains(active()) && !active()?.closest(".translate-offer")) (active() as HTMLElement).blur();
         setChrome(false);
       }
@@ -729,11 +786,23 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const changeVolume = (value: number) => {
     const v = video.current;
     const next = Math.max(0, Math.min(1, value));
+    if (next === 0 && volume > 0) localStorage.setItem(LAST_VOLUME_KEY, String(volume));
     setVolume(next); setMuted(next === 0);
     if (v) { v.volume = next; v.muted = next === 0; }
     localStorage.setItem(VOLUME_KEY, String(next));
   };
-  const toggleMute = () => { const v = video.current; if (!v) return; v.muted = !v.muted; setMuted(v.muted); };
+  const toggleMute = () => {
+    const v = video.current;
+    if (!v) return;
+    if (volume === 0) changeVolume(savedVolume(LAST_VOLUME_KEY) || 1);
+    else { v.muted = !v.muted; setMuted(v.muted); }
+  };
+  const changeSpeed = (value: number) => {
+    onSpeed(value);
+    if (video.current) video.current.defaultPlaybackRate = value;
+    if (boosting.current) boosting.current.rate = value;
+    else if (video.current) video.current.playbackRate = value;
+  };
   const toggleFullscreen = useCallback(async () => {
     if (pipWindow) return;
     if (document.fullscreenElement) { await document.exitFullscreen().catch(() => {}); return; }
@@ -917,42 +986,70 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   /* ---------- keyboard ---------- */
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
       if(sourcePicker) { if(event.key === "Escape") {event.preventDefault();setSourcePicker(false);} return; }
       const target = event.target as HTMLElement;
       // A held Space on a card button clicks on release, and arrows on a player slider such as volume stay with it; both still stop autoplay.
+      if (typeof target?.closest !== 'function') return;
       const playerSlider = target.matches("input[type='range']") && root.current?.contains(target);
       if (showNext && !panel) {
         if (event.key === "Escape" && playerSlider) { event.preventDefault(); dismissNext(); return; }
         if ((event.key === " " && target.closest(".next-card button")) || (event.key.startsWith("Arrow") && playerSlider)) cancelNextCountdown();
       }
       if (target.closest("input, textarea, select, [contenteditable='true']")) return;
-      if (event.key === " " && target.closest("button, a")) return;
+      if (event.key === " " && (panel || target.closest("button, a, summary, [role='button'], [role='slider']") || root.current?.querySelector("dialog[open]"))) return;
       const v = video.current;
       if (!v) return;
       const key = event.key.toLowerCase();
+      if (root.current?.querySelector("dialog[open], [aria-modal='true']")) return;
       if (showNext && !panel) {
         if (key === 'escape') { event.preventDefault(); dismissNext(); return; }
         if (key.startsWith('arrow')) cancelNextCountdown();
       }
-      const handled = true;
-      if (key === " " || key === "k") togglePlay();
-      else if (key === "arrowleft" || key === "j") seekBy(key === "j" ? -step : -5);
-      else if (key === "arrowright" || key === "l") seekBy(key === "l" ? step : 5);
-      else if (key === "arrowup") changeVolume(v.volume + 0.1);
-      else if (key === "arrowdown") changeVolume(v.volume - 0.1);
-      else if (key === "f") void toggleFullscreen();
-      else if (key === "m") toggleMute();
-      else if (key === "n") goNext();
-      else if (key === "c") chooseSubtitle(subtitle ? null : allSubs[0] ?? null);
+      if (panel && key !== 'escape') return;
+      const binding = keyboardShortcutKey(event);
+      const action = binding && Object.entries(prefs.playerShortcuts).find(([, value]) => value === binding)?.[0];
+      if (key === " ") { if (!event.repeat) startPress('space'); }
+      else if (key === "arrowleft") seekBy(-5);
+      else if (key === "arrowright") seekBy(5);
       else if (key === "escape") { if (panel) setPanel(null); else if (!document.fullscreenElement && !pipWindow) back(); }
       else if (/^[0-9]$/.test(key)) seekTo((Number(key) / 10) * (v.duration || total));
-      else return;
-      if (handled) { event.preventDefault(); poke(); if (showNext && nextCancelled) armNextHide(); }
+      else if (action) {
+        if (event.repeat && ['playPause', 'fullscreen', 'mute', 'nextEpisode', 'subtitles'].includes(action)) { event.preventDefault(); return; }
+        if (action === 'playPause') togglePlay();
+        else if (action === 'seekBackward') seekBy(-step);
+        else if (action === 'seekForward') seekBy(step);
+        else if (action === 'volumeUp') changeVolume(v.volume + 0.1);
+        else if (action === 'volumeDown') changeVolume(v.volume - 0.1);
+        else if (action === 'fullscreen') void toggleFullscreen();
+        else if (action === 'mute') toggleMute();
+        else if (action === 'nextEpisode') goNext();
+        else if (action === 'subtitles') chooseSubtitle(subtitle ? null : allSubs[0] ?? null);
+        else if (session && !live && (action === 'speedDown' || action === 'speedUp')) {
+          const current = boosting.current?.rate ?? v.playbackRate;
+          const next = (action === 'speedUp' ? SPEEDS.find(value => value > current) : [...SPEEDS].reverse().find(value => value < current)) ?? current;
+          changeSpeed(next);
+          setFlash({ key: Date.now(), side: 'center', label: `${next}배속` });
+        } else if (subtitle && (action === 'subtitleEarlier' || action === 'subtitleLater')) {
+          const offset = nudgeSubs(action === 'subtitleEarlier' ? -0.5 : 0.5);
+          setFlash({ key: Date.now(), side: 'center', label: `자막 ${offset > 0 ? '+' : ''}${offset.toFixed(1)}초` });
+        }
+      } else return;
+      event.preventDefault(); poke();
+      if (showNext && nextCancelled) armNextHide();
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code !== 'Space' && event.key !== ' ' || holdOrigin.current !== 'space') return;
+      event.preventDefault();
+      const wasBoosting = endPress();
+      if (!wasBoosting && !panel && !sourcePicker && !root.current?.querySelector("dialog[open]")) togglePlay();
+      poke();
     };
     window.addEventListener("keydown", onKey);
     pipWindow?.addEventListener("keydown", onKey);
-    return () => { window.removeEventListener("keydown", onKey); pipWindow?.removeEventListener("keydown", onKey); };
+    window.addEventListener("keyup", onKeyUp);
+    pipWindow?.addEventListener("keyup", onKeyUp);
+    return () => { window.removeEventListener("keydown", onKey); pipWindow?.removeEventListener("keydown", onKey); window.removeEventListener("keyup", onKeyUp); pipWindow?.removeEventListener("keyup", onKeyUp); };
   });
 
   // Observers created by this window do not follow the player into the PiP window's rendering loop.
@@ -984,11 +1081,12 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const pressTimer = useRef<number>(0);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const suppressGestureClick = useRef(false);
-  const boosting = useRef(false);
+  const boosting = useRef<{ video: HTMLVideoElement; rate: number } | null>(null);
+  const holdOrigin = useRef<number | 'space' | null>(null);
+  const mouseClicks = useRef(0);
   const pinch = useRef<{ start: number; done: boolean } | null>(null);
-  const [fill, setFill] = useState(prefs.videoFill);
+  const fill = prefs.videoFill;
   const changeFill = (value: boolean) => {
-    setFill(value);
     setDevicePref("videoFill", value);
     setFlash({ key: Date.now(), side: "center", label: value ? "화면 채우기" : "원본 비율" });
   };
@@ -1012,12 +1110,44 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     return () => { observer.disconnect(); v.removeEventListener("loadedmetadata", update); };
   }, [fill, session, pipWindow]);
   const distance = () => { const [a, b] = [...pointers.current.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
-  useEffect(() => () => { window.clearTimeout(tapTimer.current); window.clearTimeout(pressTimer.current); }, []);
+  const endPress = useCallback((cancelled = false) => {
+    window.clearTimeout(pressTimer.current);
+    if (boosting.current || (cancelled && holdOrigin.current !== null)) { suppressGestureClick.current = true; mouseClicks.current = 0; }
+    holdOrigin.current = null;
+    const previous = boosting.current;
+    if (!previous) return false;
+    boosting.current = null;
+    previous.video.playbackRate = previous.rate;
+    setBoost(false);
+    return true;
+  }, []);
+  // A single owner keeps keyboard and pointer holds from restoring each other's speed.
+  const startPress = (origin: number | 'space') => {
+    if (holdOrigin.current !== null) return;
+    holdOrigin.current = origin;
+    pressTimer.current = window.setTimeout(() => {
+      const v = video.current;
+      if (v && !v.paused && !live && !pinch.current) { boosting.current = { video: v, rate: v.playbackRate }; setBoost(true); v.playbackRate = prefs.holdSpeed; }
+    }, 450);
+  };
+  useEffect(() => { if (panel || sourcePicker) endPress(true); }, [panel, sourcePicker, endPress]);
+  useEffect(() => {
+    const cancel = () => { window.clearTimeout(tapTimer.current); pointers.current.clear(); pinch.current = null; lastTap.current = null; suppressGestureClick.current = true; mouseClicks.current = 0; endPress(); };
+    const ownerDocument = pipWindow?.document ?? document;
+    const onVisibility = () => { if (ownerDocument.hidden) cancel(); };
+    window.addEventListener('blur', cancel);
+    pipWindow?.addEventListener('blur', cancel);
+    ownerDocument.addEventListener('visibilitychange', onVisibility);
+    return () => { window.removeEventListener('blur', cancel); pipWindow?.removeEventListener('blur', cancel); ownerDocument.removeEventListener('visibilitychange', onVisibility); cancel(); };
+  }, [endPress, pipWindow, session]);
 
   const onSurfacePointerDown = (event: React.PointerEvent) => {
+    if (holdOrigin.current === 'space') return;
     lastSurfacePointer.current = event.pointerType;
-    if (event.pointerType !== "touch") return;
     if (!pointers.current.size) suppressGestureClick.current = false;
+    const surface = (event.currentTarget as HTMLElement).classList.contains("player-surface");
+    if (event.pointerType !== "touch" && (!['mouse', 'pen'].includes(event.pointerType) || event.button !== 0 || !surface)) return;
+    if (event.pointerType !== "touch") event.currentTarget.setPointerCapture(event.pointerId);
     pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.current.size === 2) {
       endPress();
@@ -1031,25 +1161,17 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     }
     // Buttons retain their normal single-tap click. Only the video surface
     // starts a hold; both layers contribute pointers to the same pinch.
-    if (pointers.current.size !== 1 || !(event.currentTarget as HTMLElement).classList.contains("player-surface")) return;
-    pressTimer.current = window.setTimeout(() => {
-      const v = video.current;
-      if (v && !v.paused && !pinch.current) { boosting.current = true; setBoost(true); v.playbackRate = 2; }
-    }, 450);
+    if (pointers.current.size !== 1 || !surface || panel) return;
+    startPress(event.pointerId);
   };
   const onSurfacePointerMove = (event: React.PointerEvent) => {
-    if (event.pointerType !== "touch" || !pointers.current.has(event.pointerId)) return;
+    if (!pointers.current.has(event.pointerId)) return;
     pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const p = pinch.current;
     if (!p || p.done || pointers.current.size !== 2) return;
     const scale = distance() / Math.max(1, p.start);
     if (scale > 1.2) { p.done = true; if (!fill) changeFill(true); }
     else if (scale < 0.83) { p.done = true; if (fill) changeFill(false); }
-  };
-  const endPress = () => {
-    window.clearTimeout(pressTimer.current);
-    if (boosting.current) { boosting.current = false; setBoost(false); if (video.current) video.current.playbackRate = speed; return true; }
-    return false;
   };
   const seekStep = (side: "left" | "right") => {
     const delta = side === "left" ? -step : step;
@@ -1059,12 +1181,14 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     seekBy(delta, side, `${total > 0 ? "+" : ""}${total}초`);
   };
   const onSurfacePointerUp = (event: React.PointerEvent) => {
+    if (!pointers.current.has(event.pointerId)) return;
     pointers.current.delete(event.pointerId);
     if (pinch.current) { if (!pointers.current.size) { pinch.current = null; poke(); } return; }
     if (endPress()) return;
+    if (suppressGestureClick.current) return;
     if (!(event.currentTarget as HTMLElement).classList.contains("player-surface")) return;
     if (panel) { setPanel(null); return; }
-    if (event.pointerType !== "touch") { togglePlay(); poke(); return; }
+    if (event.pointerType !== "touch") { mouseClicks.current = event.pointerType === 'mouse' ? Math.min(2, mouseClicks.current + 1) : 0; togglePlay(); poke(); return; }
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const x = (event.clientX - rect.left) / rect.width;
     const side = x < 0.35 ? "left" : x > 0.65 ? "right" : "center";
@@ -1084,9 +1208,11 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     if (live && side !== "center") toggle(); else tapTimer.current = window.setTimeout(toggle, 280);
   };
   const onSurfacePointerCancel = (event: React.PointerEvent) => {
+    if (!pointers.current.has(event.pointerId)) return;
     pointers.current.delete(event.pointerId);
     if (!pointers.current.size) { pinch.current = null; poke(); }
     suppressGestureClick.current = true;
+    mouseClicks.current = 0;
     window.clearTimeout(tapTimer.current);
     lastTap.current = null;
     endPress();
@@ -1096,16 +1222,26 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
   const bar = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [scrub, setScrub] = useState<number | null>(null);
+  useEffect(() => {
+    const doc=root.current?.ownerDocument ?? document;
+    const changed=()=>{if(doc.hidden){seekHeld.current=false;setScrub(null);setHover(null);}};
+    doc.addEventListener("visibilitychange",changed);
+    return ()=>doc.removeEventListener("visibilitychange",changed);
+  },[pipWindow]);
+  const leaveSeek = () => { seekHeld.current=false; setHover(null); poke(); };
   const ratioAt = (clientX: number) => {
     const rect = bar.current!.getBoundingClientRect();
     return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
   const onBarDown = (event: React.PointerEvent) => {
     (event.target as HTMLElement).setPointerCapture(event.pointerId);
+    seekHeld.current = true;
+    setHover(ratioAt(event.clientX));
     setScrub(ratioAt(event.clientX));
   };
   const onBarMove = (event: React.PointerEvent) => {
     const r = ratioAt(event.clientX);
+    seekHeld.current = event.pointerType !== "touch" || scrub !== null;
     setHover(r);
     if (scrub !== null) setScrub(r);
     poke();
@@ -1114,6 +1250,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     if (scrub === null) return;
     seekTo(ratioAt(event.clientX) * total);
     setScrub(null);
+    if (event.pointerType === "touch") leaveSeek();
   };
   const shown = scrub !== null ? scrub * total : remoteSeek ?? time;
 
@@ -1123,7 +1260,12 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
     setPanel(null);
     switchStream(id, live ? 0 : video.current?.currentTime || 0);
   };
-  const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+  const revealCurrentEpisode = useCallback((row: HTMLLIElement | null) => {
+    row?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  }, []);
+  const silent = muted || volume === 0;
+  const muteLabel = shortcutLabel('mute', silent ? '소리 켜기' : '음소거');
+  const VolumeIcon = silent ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
   const error = sessionError ?? fatal;
 
   return (
@@ -1145,8 +1287,9 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
         preload="auto"
         crossOrigin="anonymous"
         onPlay={event => { setPlaying(!event.currentTarget.paused); setEnded(false); }}
-        onPause={event => { setPlaying(!event.currentTarget.paused); saveProgress(); swapRevision(); }}
+        onPause={event => { setPlaying(!event.currentTarget.paused); if (event.currentTarget.paused) endPress(true); saveProgress(); swapRevision(); }}
         onSeeked={event => { const v = event.currentTarget; setTime(v.currentTime); setEnded(v.ended || v.currentTime >= v.duration); setWaiting(false); swapRevision(); if (translation.busy) translation.prioritize(event.currentTarget.currentTime); }}
+        onVolumeChange={event => { setMuted(event.currentTarget.muted); setVolume(event.currentTarget.volume); }}
         onWaiting={() => setWaiting(true)}
         onPlaying={() => setWaiting(false)}
         onCanPlay={() => setWaiting(false)}
@@ -1165,15 +1308,15 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
         }}
       />
 
-      <div className="player-surface" onPointerDown={onSurfacePointerDown} onPointerMove={onSurfacePointerMove} onPointerUp={onSurfacePointerUp} onPointerCancel={onSurfacePointerCancel} onContextMenu={event => event.preventDefault()} onDoubleClick={event => {
+      <div className="player-surface" onPointerDown={onSurfacePointerDown} onPointerMove={onSurfacePointerMove} onPointerUp={onSurfacePointerUp} onPointerCancel={onSurfacePointerCancel} onLostPointerCapture={event => { if (pointers.current.has(event.pointerId)) onSurfacePointerCancel(event); }} onContextMenu={event => event.preventDefault()} onDoubleClick={event => {
         const native = event.nativeEvent as MouseEvent & { sourceCapabilities?: { firesTouchEvents?: boolean } };
         // dblclick is a MouseEvent even when synthesized from touch input.
-        if (lastSurfacePointer.current === "mouse" && !native.sourceCapabilities?.firesTouchEvents) void toggleFullscreen();
+        if (lastSurfacePointer.current === "mouse" && mouseClicks.current === 2 && !native.sourceCapabilities?.firesTouchEvents) void toggleFullscreen();
       }} />
 
-      {(waiting || !session) && !error && <div className="player-loading"><Spinner size={52} /></div>}
+      {(waiting || !session) && !error && <div className={cx("player-loading", session && !ended && !panel && chrome && "has-center-control")} role="status" aria-label="영상 불러오는 중"><Spinner size={52} /></div>}
       {flash && <div key={flash.key} className={cx("player-flash", `flash-${flash.side}`)} aria-hidden="true"><div>{flash.side === "left" ? <Rewind size={26} fill="currentColor" /> : flash.side === "right" ? <FastForward size={26} fill="currentColor" /> : null}<span>{flash.label}</span></div></div>}
-      {boost && <div className="player-boost"><FastForward size={18} />2배속</div>}
+      {boost && <div className="player-boost" role="status"><FastForward size={18} />{prefs.holdSpeed}배속</div>}
 
       <header className="player-top">
         <button className="icon-btn icon-btn-l" aria-label="뒤로" onClick={back}><ArrowLeft size={28} /></button>
@@ -1184,7 +1327,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
       </header>
 
       {!playing && session && !waiting && !error && !ended && (
-        <button className="player-bigplay" aria-label="재생" onClick={togglePlay}><Play size={44} fill="currentColor" /></button>
+        <button className="player-bigplay is-visible" aria-label="재생" onClick={togglePlay}><Play size={44} fill="currentColor" /></button>
       )}
 
       {session && !error && !ended && !panel && (
@@ -1292,7 +1435,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
         navigate(`/watch/${encodeURIComponent(id)}?t=${Math.max(0,Math.floor(at))}`);
       }}/>}
       <footer className="player-bottom">
-        {!live && <div className="seek" ref={bar} onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerLeave={() => setHover(null)}
+        {!live && <div className="seek" ref={bar} onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerLeave={leaveSeek} onPointerCancel={() => {setScrub(null);leaveSeek();}}
           role="slider" aria-label="재생 위치" aria-valuemin={0} aria-valuemax={Math.round(total)} aria-valuenow={Math.round(shown)} aria-valuetext={clock(shown)} tabIndex={0}>
           <div className="seek-rail">
             <i className="seek-buffer" style={{ width: `${total ? (buffered / total) * 100 : 0}%` }} />
@@ -1301,31 +1444,34 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
             <i className="seek-fill" style={{ width: `${total ? (shown / total) * 100 : 0}%` }} />
           </div>
           <i className="seek-thumb" style={{ left: `${total ? (shown / total) * 100 : 0}%` }} />
-          {hover !== null && <span className="seek-tip" style={{ left: `${hover * 100}%` }}>{clock(hover * total)}</span>}
+          {(hover !== null || remoteSeek !== null) && chrome && total > 0 && <span className="seek-tip" style={{ left: `clamp(84px, ${(hover ?? remoteSeek! / total) * 100}%, calc(100% - 84px))` }}>
+            {session && prefs.seekPreview && <SeekPreview key={session.sessionId} session={session} seconds={hover !== null ? hover * total : remoteSeek!} poster={media.data?.backdrop ?? media.data?.poster} />}
+            {clock(hover !== null ? hover * total : remoteSeek!)}
+          </span>}
         </div>}
 
         <div className="player-controls" data-remote-group>
           <div className="controls-left">
-            <button className="icon-btn icon-btn-l" data-remote-entry aria-label={playing ? "일시정지 (K)" : "재생 (K)"} title={playing ? "일시정지 (K)" : "재생 (K)"} onClick={togglePlay}>
+            <button className="icon-btn icon-btn-l" data-remote-entry aria-label={shortcutLabel('playPause', playing ? '일시정지' : '재생')} title={shortcutLabel('playPause', playing ? '일시정지' : '재생')} onClick={togglePlay}>
               {playing ? <Pause size={30} fill="currentColor" /> : <Play size={30} fill="currentColor" />}
             </button>
-            {!live && <><button className="icon-btn icon-btn-l" aria-label={`${step}초 뒤로 (J)`} title={`${step}초 뒤로 (J)`} onClick={() => seekBy(-step)}><RotateCcw size={26} /></button>
-            <button className="icon-btn icon-btn-l" aria-label={`${step}초 앞으로 (L)`} title={`${step}초 앞으로 (L)`} onClick={() => seekBy(step)}><RotateCw size={26} /></button></>}
-            <div className="volume">
-              <button className="icon-btn icon-btn-l" aria-label="음소거 (M)" title="음소거 (M)" onClick={toggleMute}><VolumeIcon size={26} /></button>
+            {!live && <><button className="icon-btn icon-btn-l" aria-label={shortcutLabel('seekBackward', `${step}초 뒤로`)} title={shortcutLabel('seekBackward', `${step}초 뒤로`)} onClick={() => seekBy(-step)}><RotateCcw size={26} /></button>
+            <button className="icon-btn icon-btn-l" aria-label={shortcutLabel('seekForward', `${step}초 앞으로`)} title={shortcutLabel('seekForward', `${step}초 앞으로`)} onClick={() => seekBy(step)}><RotateCw size={26} /></button></>}
+            <div className={cx("volume", silent && "is-silent")}>
+              <button className="icon-btn icon-btn-l" aria-label={muteLabel} title={muteLabel} onClick={toggleMute}><VolumeIcon size={26} /></button>
               <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : volume} aria-label="볼륨" onChange={event => changeVolume(Number(event.target.value))} style={{ "--fill": `${(muted ? 0 : volume) * 100}%` } as React.CSSProperties} />
             </div>
             <span className="player-time">{live ? <b className="live-label">● LIVE</b> : <>{clock(shown)} <span>/ {clock(total)}</span></>}</span>
           </div>
           <div className="controls-right">
-            {session?.next && <button className="icon-btn icon-btn-l" aria-label="다음 화 (N)" title="다음 화 (N)" onClick={goNext}><SkipForward size={26} /></button>}
+            {session?.next && <button className="icon-btn icon-btn-l" aria-label={shortcutLabel('nextEpisode', '다음 화')} title={shortcutLabel('nextEpisode', '다음 화')} onClick={goNext}><SkipForward size={26} /></button>}
             {episodes.length > 1 && <button className={cx("icon-btn icon-btn-l", panel === "episodes" && "is-active")} aria-label="회차 목록" title="회차 목록" onClick={() => setPanel(panel === "episodes" ? null : "episodes")}><ListVideo size={26} /></button>}
             {session && (
-              <button className={cx("icon-btn icon-btn-l", panel === "subs" && "is-active")} aria-label="자막 및 음성" title="자막 및 음성 (C)" onClick={() => setPanel(panel === "subs" ? null : "subs")}><Captions size={26} /></button>
+              <button className={cx("icon-btn icon-btn-l", panel === "subs" && "is-active")} aria-label="자막 및 음성" title="자막 및 음성" onClick={() => setPanel(panel === "subs" ? null : "subs")}><Captions size={26} /></button>
             )}
             <button className={cx("icon-btn icon-btn-l", panel === "settings" && "is-active")} aria-label="재생 설정" title="재생 설정" onClick={() => setPanel(panel === "settings" ? null : "settings")}><Settings size={26} /></button>
             {("pictureInPictureEnabled" in document || documentPipSupported()) && <button className={cx("icon-btn icon-btn-l hide-mobile", pipWindow && "is-active")} aria-label={pipWindow ? "PIP 닫기" : "PIP"} title={pipWindow ? "PIP 닫기" : "PIP"} onClick={() => void pip()}><PictureInPicture2 size={26} /></button>}
-            {!pipWindow && <button className="icon-btn icon-btn-l" aria-label="전체 화면 (F)" title="전체 화면 (F)" onClick={() => void toggleFullscreen()}>{fullscreen ? <Minimize size={26} /> : <Maximize size={26} />}</button>}
+            {!pipWindow && <button className="icon-btn icon-btn-l" aria-label={shortcutLabel('fullscreen', '전체 화면')} title={shortcutLabel('fullscreen', '전체 화면')} onClick={() => void toggleFullscreen()}>{fullscreen ? <Minimize size={26} /> : <Maximize size={26} />}</button>}
           </div>
         </div>
       </footer>
@@ -1470,7 +1616,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
                 <span className="pf-label">재생 속도</span>
                 <div className="seg seg-fill" role="group" aria-label="재생 속도" style={{ "--choice-count": SPEEDS.length } as React.CSSProperties}>
                   {SPEEDS.map(value => (
-                    <button key={value} className={cx(speed === value && "is-active")} aria-pressed={speed === value} onClick={() => { setSpeed(value); if (video.current) video.current.playbackRate = value; }}>{value === 1 ? "1x" : `${value}x`}</button>
+                    <button key={value} className={cx(speed === value && "is-active")} aria-pressed={speed === value} onClick={() => changeSpeed(value)}>{value === 1 ? "1x" : `${value}x`}</button>
                   ))}
                 </div>
               </div>
@@ -1499,7 +1645,7 @@ function WatchPlayer({ episodeId, fullscreenHost, pip: documentPip, carry, onCar
               {episodes.map(episode => {
                 const current = episode.id === session.episodeId;
                 return (
-                  <li key={episode.id}>
+                  <li key={episode.id} ref={current ? revealCurrentEpisode : undefined}>
                     <Link to={`/watch/${encodeURIComponent(episode.id)}`} replace className={cx("panel-episode", current && "is-current")} aria-current={current ? "true" : undefined}>
                       <span className="panel-episode-thumb"><Artwork src={episode.thumb} title={episode.title} ratio="landscape" width={240} labelFallback={false} />{episode.progress && !episode.progress.completed && episode.duration ? <ProgressBar ratio={episode.progress.position / episode.duration} className="card-progress" /> : null}</span>
                       <span className="panel-episode-body"><b>{episode.name ? `${episode.number}. ${episode.name}` : /^\d+화$/.test(episodeTitle(episode.title)) ? episodeTitle(episode.title) : `${episode.number}. ${episodeTitle(episode.title)}`}</b><small>{current ? "재생 중" : episode.progress?.completed ? "시청 완료" : episode.duration ? clock(episode.duration) : ""}</small></span>

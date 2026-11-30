@@ -2,7 +2,8 @@
 export const MAX_SYNC_BYTES = 3 * 1024 * 1024;
 export type SyncRow = { version: number; value: Record<string, unknown> | null };
 export type SyncDocument = { revision: number; rows: Record<string, SyncRow> };
-export type SyncChange = { key: string; base: number; value: SyncRow['value'] };
+export type { SyncChange } from '../sync-schema.js';
+import type { SyncChange } from '../sync-schema.js';
 export function validateSync(input: any): { since: number; changes: SyncChange[] } {
   if (!input || !Number.isSafeInteger(input.since) || input.since < 0 || !Array.isArray(input.changes) || input.changes.length > 100) throw new Error('invalid_sync');
   const seen = new Set();

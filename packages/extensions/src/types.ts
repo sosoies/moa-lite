@@ -26,7 +26,7 @@ export interface CompatibilityPreference {
   choices?: readonly { label: string; value: string | number }[];
 }
 export interface SourceWebViewRequest { url: string; headers?: Record<string, string>; script: string; waitUntil: 'load'; timeoutMs: number }
-export interface SourceItem { type?: 'anime' | 'movie' | 'series'; name: string; link: string; imageUrl?: string; imageHeaders?: Record<string, string>; description?: string; genre?: string[]; status?: number; author?: string; chapters?: SourceEpisode[] }
+export interface SourceItem { partial?: boolean; complete?: boolean; hasNextPage?: boolean; type?: 'anime' | 'movie' | 'series'; name: string; link: string; imageUrl?: string; imageHeaders?: Record<string, string>; description?: string; genre?: string[]; status?: number; author?: string; chapters?: SourceEpisode[] }
 export interface SourceEpisode { name: string; url: string; dateUpload?: string; scanlator?: string }
 export interface SourcePage { list: SourceItem[]; hasNextPage: boolean; browse?: unknown }
 export interface SourceVideo { url: string; originalUrl?: string; quality?: string; headers?: Record<string, string>; subtitles?: Array<{ file: string; label: string }>; audios?: Array<{ file: string; label: string }> }

@@ -2,7 +2,6 @@ import { SourceIdentities } from './source-identity.js';
 import { isInlineHls } from './inline-hls.js';
 import { SourceQueue, type SourceLane } from './source-queue.js';
 import { CacheStats } from './cache-stats.js';
-import { DetailPolicy } from './detail-policy.js';
 import { SourceReadCache } from './source-cache.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ApkBridge, apkIconUrl, type ApkEntry, type ExtractedVideos } from './apk-bridge.js';
@@ -29,7 +28,6 @@ export class Sources {
   private abort = new AbortController();
   private reads: SourceReadCache;
   readonly stats = new CacheStats();
-  private details: DetailPolicy;
   private identities: SourceIdentities;
   private navigationRevision = new Map<string,number>();
   private failedNavigation = new Map<string,{source:string;until:number}>();
@@ -50,7 +48,6 @@ export class Sources {
       INSERT OR IGNORE INTO source_repositories(url) SELECT DISTINCT repository FROM source_entries;`);
     if(!db.all('PRAGMA table_info(source_repositories)').some(r=>r.name==='kind')) db.db.exec("ALTER TABLE source_repositories ADD COLUMN kind TEXT NOT NULL DEFAULT 'mangayomi-js'");
     this.reads = new SourceReadCache(db,this.abort.signal,Date.now,undefined,this.stats);
-    this.details = new DetailPolicy(db);
     this.identities = new SourceIdentities(db);
   }
   network() {
@@ -62,7 +59,7 @@ export class Sources {
     let value: string; try { value = parseOutboundProxy(proxy) || ''; } catch { throw new ApiFailure(400,'invalid-proxy-address'); }
     if (this.network().revision !== revision) throw new ApiFailure(409,'network-settings-conflict');
     this.db.run('INSERT OR REPLACE INTO server_network VALUES(1,?,?)',value,revision+1);
-    this.reads.clear(); this.db.run('DELETE FROM source_detail_observations'); this.db.run('UPDATE source_media SET detail_at=0');
+    this.reads.clear(); this.db.run('UPDATE source_detail_observations SET completed=0,reset_until=0'); this.db.run('UPDATE source_media SET detail_at=0');
     return this.network();
   }
   async testNetwork(proxy: string) {
@@ -263,7 +260,7 @@ export class Sources {
   }
   invalidate(id: string) {
     this.navigationRevision.set(id,(this.navigationRevision.get(id)||0)+1);
-    for(const [key,value] of this.failedNavigation)if(value.source===id)this.failedNavigation.delete(key); this.reads.invalidate(id); this.details.invalidateSource(id); this.db.run('UPDATE source_media SET detail_at=0 WHERE source_id=?', id); }
+    for(const [key,value] of this.failedNavigation)if(value.source===id)this.failedNavigation.delete(key); this.reads.invalidate(id); this.catalog.details.invalidateSource(id); this.db.run('UPDATE source_media SET detail_at=0 WHERE source_id=?', id); }
   configure(id: string, values: { enabled?: boolean; type?: MediaType; live?: boolean }) {
     const r = this.row(id, false);
     if (!r.code) throw new ApiFailure(409, 'source-not-installed');
@@ -456,19 +453,26 @@ export class Sources {
     const ids=result.ids.filter(mid=>this.db.get('SELECT 1 FROM media WHERE id=?',mid));
     return {items:this.catalog.kids.filter(ids.map(id=>({id})),profile).map(({id:mid})=>this.catalog.card(this.db.get('SELECT * FROM media WHERE id=?',mid)!,profile)),page,hasNextPage:result.more};
   }
-  detail(id:string) {
-    const mapping=this.db.get('SELECT source_id FROM source_media WHERE media_id=?',id);
-    return mapping?this.trackRead(mapping.source_id,()=>this.detailRead(id)):Promise.resolve();
+  detailRefreshing(id: string) {
+    const mapping = this.db.get('SELECT source_id FROM source_media WHERE media_id=?', id);
+    return Boolean(mapping && this.reads.pending(mapping.source_id, 'detail:' + id));
   }
-  private async detailRead(id: string) {
+  detail(id: string, force = false) {
+    const mapping = this.db.get('SELECT source_id FROM source_media WHERE media_id=?', id);
+    return mapping ? this.trackRead(mapping.source_id, () => this.detailRead(id, force)) : Promise.resolve();
+  }
+  private async detailRead(id: string, force: boolean) {
     const mapping = this.db.get('SELECT * FROM source_media WHERE media_id=?', id);
     if (!mapping) return;
     if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
     this.row(mapping.source_id);
-    const cacheKey='detail:'+id;
-    // Reuse successful details from before the persistent shared cache migration.
-    if(mapping.detail_at>0)this.reads.prime(mapping.source_id,cacheKey,true,mapping.detail_at);
-    return this.reads.read(mapping.source_id,cacheKey,this.details.policy(id),current=>this.serial(mapping.source_id, async () => {
+    const cacheKey = 'detail:' + id;
+    const hasEpisodes = Boolean(this.db.get('SELECT 1 FROM available_episodes WHERE media_id=? LIMIT 1', id));
+    const observed = this.db.get('SELECT episode_ids FROM source_episode_snapshots WHERE media_id=?', id);
+    if (mapping.detail_at > 0 && hasEpisodes || observed?.episode_ids != null) this.reads.prime(mapping.source_id,cacheKey,hasEpisodes,mapping.detail_at);
+    const policy = this.catalog.details.policy(id);
+    return this.reads.read(mapping.source_id,cacheKey,{freshMs:policy.freshMs,staleMs:Infinity,emptyStaleMs:Infinity,
+      empty:value=>value===false || (value===true && !hasEpisodes),force},(current,background)=>this.serial(mapping.source_id, async () => {
       current();const row = this.row(mapping.source_id);
       const entry = JSON.parse(row.installed_entry || row.entry);
       const title=this.db.get('SELECT title FROM media WHERE id=?',id)?.title||'';
@@ -476,8 +480,11 @@ export class Sources {
       const navigation=await this.navigationCall(mapping.source_id,'detail',currentUrl,{title});
       const raw = navigation.result as SourceItem;
       current();this.row(mapping.source_id);
-      if (!raw || !Array.isArray(raw.chapters)) throw new ApiFailure(502, 'source-invalid-response');
-      let chapters = raw.chapters.slice(0, 10_000).filter(e => text(e.url, 16_384));
+      if (!Array.isArray(raw?.chapters) || raw.chapters.length > 10_000 || raw.partial === true || raw.complete === false || raw.hasNextPage === true) throw new ApiFailure(502, 'source-invalid-response');
+      let chapters = raw.chapters;
+      for (const chapter of chapters) {
+        if (typeof chapter?.url !== 'string' || !chapter.url.trim() || chapter.url.length > 16_384) throw new ApiFailure(502, 'source-invalid-response');
+      }
       if (JSON.parse(row.installed_entry || row.entry)?.format === 'aniyomi-apk' && row.type === 'movie') {
         // Movie entries are often trailers plus the feature, not chronological episodes.
         const priority = (name:string) => /본편|full movie/i.test(name) ? 0 : /예고|티저|티져|trailer|teaser/i.test(name) ? 2 : 1;
@@ -503,13 +510,13 @@ export class Sources {
         }
         // Mangayomi JSON completed=1; Aniyomi SAnime completed=2.
         const apk = JSON.parse(row.installed_entry || row.entry).format === 'aniyomi-apk';
-        this.details.observe(id, [...observed].map(([episodeId,number])=>({id:episodeId,number})), raw.status === (apk ? 2 : 1));
+        this.catalog.details.observe(id, [...observed].map(([episodeId,number])=>({id:episodeId,number})), raw.status === (apk ? 2 : 1));
         this.db.run('UPDATE source_media SET detail_at=? WHERE media_id=?', Date.now(), id);
       });
-      return true;
-    }, 'interactive'));
+      return parsed.length > 0;
+    }, background ? 'background' : 'interactive'));
   }
-  remoteEpisode(episodeId: string) { return this.db.get('SELECT s.source_id,s.media_id,e.url FROM source_episodes e JOIN episodes ep ON ep.id=e.episode_id JOIN source_media s ON s.media_id=ep.media_id WHERE e.episode_id=?', episodeId); }
+  remoteEpisode(episodeId: string) { return this.db.get('SELECT s.source_id,s.media_id,e.url FROM source_episodes e JOIN available_episodes ep ON ep.id=e.episode_id JOIN source_media s ON s.media_id=ep.media_id WHERE e.episode_id=?', episodeId); }
   async videos(episodeId: string) {
     const source = this.remoteEpisode(episodeId); if (!source) throw new ApiFailure(404, 'episode-not-found');
     return this.serial(source.source_id, async () => {

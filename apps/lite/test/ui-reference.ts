@@ -42,6 +42,13 @@ export async function compareOriginalUi(browser: Browser, lite: Page, api: (path
       await lite.setViewportSize(viewport); await original.setViewportSize(viewport);
       await lite.goto('http://127.0.0.1:5190/title/' + media); await original.goto('http://127.0.0.1:5191/title/' + media);
       for (const page of [lite, original]) { await page.getByRole('heading', { name: 'Fixture Series', exact: true }).waitFor(); await page.waitForLoadState('networkidle'); await page.evaluate(() => document.fonts.ready); }
+      // The approved episode refresh action is new in MOA a55ba21. Verify it
+      // separately, then compare every legacy pixel at the original layout.
+      const refresh = lite.getByRole('button', {name:'회차 새로고침'});
+      await refresh.waitFor();
+      assert(await refresh.isVisible());
+      await lite.screenshot({fullPage:true, animations:'disabled', path:resolve(artifacts,`${name}-refresh.png`)});
+      const approvedControl = await lite.addStyleTag({content:'.source-detail-refresh { display:none !important }'});
       const current = await lite.screenshot({ fullPage: true, animations: 'disabled', path: resolve(artifacts, `${name}.png`) });
       const previous = await original.screenshot({ fullPage: true, animations: 'disabled', path: resolve(artifacts, `${name}-original.png`) });
       const result = await lite.evaluate(async ([current, previous]) => {
@@ -59,6 +66,7 @@ export async function compareOriginalUi(browser: Browser, lite: Page, api: (path
       assert.equal(result.width, result.referenceWidth); assert.equal(result.height, result.referenceHeight);
       assert.equal(result.different, 0, `${name}: ${result.different} pixels differ`);
       comparisons.push({ name, ...result });
+      await approvedControl.evaluate(style => style.parentNode?.removeChild(style));
     }
     await writeFile(resolve(artifacts, 'ui-comparison.json'), JSON.stringify(comparisons, null, 2));
     console.log('PASS pixel-identical desktop/mobile title UI with the same data');

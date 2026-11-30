@@ -1,5 +1,7 @@
+import { watchlistUpdates } from '../../server/src/watchlist-updates.js';
 import { identitySchema, workIdentity, episodeIdentity, restoreIdentities } from './source-identity-sync.js';
 import { SourceIdentities } from '../../server/src/source-identity.js';
+import { hideContinue, writeViewingProgress, saveSubtitleChoice } from './viewer-state.js';
 import { selectPlaybackStream } from './playback-streams.js';
 import { subtitleSearchTtl, reuseSubtitleSearch } from './subtitle-cache.js';
 import { mergeBackground } from './background-state.js';
@@ -18,14 +20,17 @@ import { subtitleQuery } from '../../../apps/server/src/subtitle-query.js';
 import { playbackMediaType } from '../../../apps/server/src/tmdb.js';
 import { subtitleDocument, nextBatch, translatedRanges } from '../../../apps/server/src/translation/subtitle.js';
 import { AniSkipClient } from '../../../packages/skip-markers/src/aniskip.js';
-import { randomUUID } from './crypto.js';
+import { createHash, randomUUID } from './crypto.js';
 import { hash, now, ApiFailure } from '../domain.js';
 import { host, hostReply } from './host.js';
 import { compatibilityHttp } from './extensions.js';
 import type { Account, PlaybackSession, SubtitleTrack } from '@moa/shared';
 
+import { compareSyncEvents, requiresSyncV2, syncSchema } from '../sync-schema.js';
+import { applyAvailability, availabilitySchema, episodeAvailability, expireOlderDetail } from './catalog-sync.js';
+
 const SQL = initSqlJs({ locateFile: () => '/runtime/sql-wasm.wasm' });
-const primary: Record<string, string[]> = { profiles: ['id'], settings: ['id'], media: ['id'], episodes: ['id'], source_media: ['media_id'], source_episodes: ['episode_id'], source_images: ['id'], tmdb_links: ['media_id'], progress: ['profile_id', 'episode_id'], watchlist: ['profile_id', 'media_id'], title_group_overrides: ['profile_id', 'media_id'], lite_work_identity: ['media_id'], lite_episode_identity: ['episode_id'] };
+const primary = Object.fromEntries(Object.entries(syncSchema).map(([table, schema]) => [table, schema.key]));
 const order = Object.keys(primary);
 let database: SqliteDatabase, db: Store, catalog: Catalog, sources: Sources, groups: TitleGroups, franchises: Franchises, tmdb: Tmdb;
 let actor: Account, config: any, syncState: any, shared: any;
@@ -44,7 +49,7 @@ async function initialize(state: any, account: Account, settings: any) {
     actor = account; config = settings; syncState = state.sync; shared = state.shared; return;
   }
   const previous = database;
-  if (sources) { await franchises.close(); await sources.close(); tmdb.close(); }
+  if (sources) { tmdb.close(); await franchises.close(); await sources.close(); }
   actor = account; config = settings;
   const sql = await SQL;
   database = new SqliteDatabase(sql, state?.bytes ? new Uint8Array(state.bytes) : undefined);
@@ -54,7 +59,7 @@ async function initialize(state: any, account: Account, settings: any) {
   // Credentials remain on the server. The original matcher sends requests through this broker.
   tmdb = new Tmdb(db, () => {}, { token: config.tmdb.configured ? 'broker' : undefined, fetch: async (url: any, init?: RequestInit) => {
     const wire = await host('api', { path: '/lite/tmdb', body: { url: String(url) } }, init?.signal ?? undefined);
-    return new Response(JSON.stringify(wire.value), { status: wire.status, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify(wire.value), { status: wire.status, headers: { 'Content-Type': 'application/json', ...(wire.retryAfter ? { 'Retry-After': wire.retryAfter } : {}) } });
   } });
   catalog.metadata = tmdb.enabled;
   franchises = new Franchises(catalog, groups, sources, tmdb);
@@ -63,14 +68,15 @@ async function initialize(state: any, account: Account, settings: any) {
   db.db.exec(`CREATE TABLE IF NOT EXISTS lite_jobs(id TEXT PRIMARY KEY,profile TEXT NOT NULL,episode TEXT NOT NULL,payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS lite_searches(id TEXT PRIMARY KEY,profile TEXT NOT NULL,episode TEXT NOT NULL,payload TEXT NOT NULL,expires INTEGER NOT NULL)`);
   identitySchema(db);
+  availabilitySchema(db);
   database.onWrite = checkpoint;
   sharedBaseline = JSON.stringify(shared.pending ?? shared.value ?? sharedValue());
 }
 function snapshotRows() {
   const result: Record<string, any> = {};
   const put = (table: string, rows: any[]) => { for (const row of rows) result[JSON.stringify([table, ...primary[table].map(k => row[k])])] = row; };
-  for (const table of ['profiles', 'settings', 'progress', 'watchlist', 'title_group_overrides']) put(table, db.all(`SELECT * FROM ${table}`));
-  const media = new Set<string>([...db.all('SELECT media_id FROM watchlist'), ...db.all('SELECT e.media_id FROM progress p JOIN episodes e ON e.id=p.episode_id'), ...db.all('SELECT media_id FROM title_group_overrides')].map(r => r.media_id));
+  for (const table of ['profiles', 'settings', 'progress', 'watchlist', 'title_group_overrides', 'continue_visibility', 'subtitle_choices']) put(table, db.all(`SELECT * FROM ${table}`));
+  const media = new Set<string>([...db.all('SELECT media_id FROM watchlist'), ...db.all('SELECT e.media_id FROM progress p JOIN episodes e ON e.id=p.episode_id'), ...db.all('SELECT media_id FROM title_group_overrides'), ...db.all('SELECT media_id FROM continue_visibility'), ...db.all('SELECT e.media_id FROM episodes e JOIN subtitle_choices s ON s.episode_id=e.id')].map(r => r.media_id));
   for (const id of media) {
     put('media', db.all('SELECT * FROM media WHERE id=?', id).map(row => {
       const metadata = JSON.parse(row.metadata);
@@ -79,7 +85,8 @@ function snapshotRows() {
     }));
     put('source_media', db.all('SELECT * FROM source_media WHERE media_id=?', id).map(row => ({ ...row, detail_at: 0 })));
     put('tmdb_links', db.all("SELECT * FROM tmdb_links WHERE media_id=? AND status IN ('manual','off')", id));
-    const episodes = db.all('SELECT e.* FROM episodes e JOIN progress p ON p.episode_id=e.id WHERE e.media_id=?', id);
+    put('lite_catalog_marks', db.all('SELECT * FROM lite_catalog_marks WHERE media_id=?', id));
+    const episodes = db.all('SELECT * FROM episodes WHERE media_id=? AND (id IN (SELECT episode_id FROM progress) OR id IN (SELECT episode_id FROM subtitle_choices))', id);
     // Keep one actionable next episode per profile, without inventing viewing history
     // or synchronizing an entire catalogue just to display Continue Watching.
     for (const { profile_id } of db.all('SELECT DISTINCT p.profile_id FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE e.media_id=?', id)) {
@@ -90,6 +97,7 @@ function snapshotRows() {
       }
     }
     put('episodes', episodes);
+    put('lite_episode_availability', episodeAvailability(db, id, episodes));
     const identity = workIdentity(db, id);
     if (identity) put('lite_work_identity', [identity]);
     for (const episode of episodes) put('lite_episode_identity', [episodeIdentity(db, episode.id)]);
@@ -118,10 +126,18 @@ function applyRows(rows: Record<string, any>) {
       const identity = JSON.parse(key); if (identity[0] !== table || !row.value) continue;
       const allowed = new Set(db.all(`PRAGMA table_info(${table})`).map(r => r.name));
       const value = { ...row.value, ...(table === 'profiles' ? { account_id: actor.id } : {}) };
+      if (requiresSyncV2(table)) {
+        const local = db.get(`SELECT * FROM ${table} WHERE ${primary[table].map(name => name+'=?').join(' AND ')}`, ...identity.slice(1));
+        if (local && compareSyncEvents(table, local, value) > 0) continue;
+      }
       if (table === 'media') {
         const cached = db.get('SELECT metadata FROM media WHERE id=?', value.id);
         // Cloud rows hold references only. Keep the device's full source detail cache.
         if (cached) value.metadata = JSON.stringify({ ...JSON.parse(cached.metadata), ...JSON.parse(value.metadata) });
+      }
+      if (table === 'source_media') {
+        const local = db.get('SELECT detail_at FROM source_media WHERE media_id=? AND source_id=? AND url=?', value.media_id, value.source_id, value.url);
+        if (local) value.detail_at = local.detail_at;
       }
       if (table === 'source_media' && !db.get('SELECT 1 FROM source_entries WHERE id=?', value.source_id)) {
         const provider = JSON.parse(db.get('SELECT metadata FROM media WHERE id=?', value.media_id)!.metadata).provider;
@@ -130,6 +146,8 @@ function applyRows(rows: Record<string, any>) {
       const columns = Object.keys(value); if (columns.some(k => !allowed.has(k)) || primary[table].some((k, i) => value[k] !== identity[i + 1])) throw new ApiFailure(400, 'invalid-sync');
       const update = columns.filter(k => !primary[table].includes(k));
       db.run(`INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')}) ON CONFLICT(${primary[table].join(',')}) DO ${update.length ? 'UPDATE SET ' + update.map(k => `${k}=excluded.${k}`).join(',') : 'NOTHING'}`, ...columns.map(k => value[k]));
+      if (table === 'lite_episode_availability') applyAvailability(db, value);
+      if (table === 'lite_catalog_marks') expireOlderDetail(db, value.media_id, value.changed_at);
     }
     for (const table of [...order].reverse()) for (const [key, row] of Object.entries(rows)) {
       const identity = JSON.parse(key); if (identity[0] !== table || row.value !== null) continue;
@@ -171,13 +189,16 @@ function validateProfile(body: any, required = false) {
 }
 function profile(id: string | null) { if (!id || !db.get('SELECT 1 FROM profiles WHERE id=? AND account_id=?', id, actor.id)) throw new ApiFailure(401, 'profile-required'); return id; }
 function admin() { if (actor.role !== 'admin') throw new ApiFailure(403, 'admin-required'); }
-function episode(id: string) { const row = db.get('SELECT e.*,m.title AS original_title,m.type FROM episodes e JOIN media m ON m.id=e.media_id WHERE e.id=?', id); if (!row) throw new ApiFailure(404, 'episode-not-found'); return row; }
+function episode(id: string) { const row = db.get('SELECT e.*,m.title AS original_title,m.type FROM available_episodes e JOIN media m ON m.id=e.media_id WHERE e.id=?', id); if (!row) throw new ApiFailure(404, 'episode-not-found'); return row; }
 function normalizedSubtitle(content: string, format: string) { return host('api', { path: '/lite/convert', body: { content, format } }); }
-function track(content: string, format: 'ass' | 'vtt', extra: any): any { return { ...extra, format, __content: content }; }
+function track(content: string, format: 'ass' | 'vtt', extra: any, identity = content): any {
+  const digest = createHash('sha256').update(JSON.stringify([format, identity])).digest('hex');
+  return { ...extra, choiceId: extra.source + ':' + digest, format, __content: content };
+}
 function jobView(record: any) {
   const doc = subtitleDocument(record.content, record.format);
   return { id: record.id, episodeId: record.episode, state: record.state, revision: record.revision, partial: record.state !== 'completed', done: Object.keys(record.output).length, total: doc.lines.length, model: record.model, cached: !!record.cached, error: record.error, translatedRanges: translatedRanges(doc.lines, record.output),
-    ...(Object.keys(record.output).length ? { track: track(doc.render(record.output, record.state !== 'completed'), doc.format, { id: record.id, label: '한국어 · AI 번역', lang: 'ko', source: 'translation', default: true }) } : {}) };
+    ...(Object.keys(record.output).length ? { track: track(doc.render(record.output, record.state !== 'completed'), doc.format, { id: record.id, label: '한국어 · AI 번역', lang: 'ko', source: 'translation', default: true }, record.digest) } : {}) };
 }
 function getJob(id: string, pid: string) { const row = db.get('SELECT payload FROM lite_jobs WHERE id=? AND profile=?', id, pid); if (!row) throw new ApiFailure(404, 'translation-job-not-found'); return JSON.parse(row.payload); }
 function saveJob(job: any) { db.run('INSERT OR REPLACE INTO lite_jobs VALUES(?,?,?,?)', job.id, job.profile, job.episode, JSON.stringify(job)); }
@@ -195,6 +216,7 @@ async function startJob(id: string, pid: string, body: any) {
 }
 async function playback(pid: string, body: any): Promise<PlaybackSession> {
   const ep = episode(body.episodeId); catalog.kids.assert(ep.media_id, pid);
+  const visibility = db.get('SELECT token FROM continue_visibility WHERE profile_id=? AND media_id=? AND hidden=1', pid, ep.media_id);
   const videos = await sources.videos(body.episodeId).catch(error => {
     if (error?.message === 'source_browser_unavailable' || error?.statusCode < 500) throw error;
     throw new ApiFailure(502, 'source-video-extraction-failed');
@@ -223,6 +245,8 @@ async function playback(pid: string, body: any): Promise<PlaybackSession> {
   const progress = list.find(episode => episode.id === ep.id)?.progress;
   const savedPosition = !progress?.completed ? progress?.position ?? 0 : 0;
   const session: PlaybackSession = { sessionId: randomUUID(), episodeId: ep.id, mediaId: detail.id, mediaTitle: detail.title, mediaType: playbackMediaType(db, detail.id, detail.type), episodeTitle: ep.title, episodeLabel: `S${ep.season}:E${ep.number}`, mode: 'direct', ...(item.url.startsWith('data:') && item.originalUrl ? { originalUrl: item.originalUrl } : {}), url: item.url, mime: remoteMediaType(item.url), headers: item.headers ?? {}, transport: 'direct', live, duration: ep.duration || 0, streams, streamId, startPosition: live ? 0 : body.startPosition ?? savedPosition, resumeFromHistory: !live && body.startPosition == null && savedPosition > 0, subtitles, audioTracks: [], next: !live && next ? { episodeId: next.id, title: detail.title, label: next.title, thumb: next.thumb } : null };
+  if (!live) session.continueVisibility = { token: visibility?.token ?? null, startPosition: session.startPosition };
+  session.subtitleChoiceId = db.get('SELECT choice FROM subtitle_choices WHERE profile_id=? AND episode_id=?', pid, ep.id)?.choice;
   sessions.set(session.sessionId, session); return session;
 }
 async function dispatch(path: string, method: string, body: any, pid: string | null): Promise<any> {
@@ -253,7 +277,12 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
   const prof = profile(pid);
   if (parts[0] === 'sources' && id) {
     const action = parts[2];
-    if (action === 'browse') return withMetadata(await sources.browse(id, prof, body.mode ?? q.mode ?? 'popular', body.page ?? Number(q.page ?? 1), body.q ?? q.q ?? '', body.selection), prof);
+    if (action === 'browse') {
+      const mode = body.mode ?? q.mode ?? 'popular';
+      const page = await sources.browse(id, prof, mode, body.page ?? Number(q.page ?? 1), body.q ?? q.q ?? '', body.selection);
+      // Search renders the existing card metadata without probing every unmatched title.
+      return mode === 'search' ? page : withMetadata(page, prof);
+    }
     if (action === 'filters') return sources.capabilities(id);
     if (action === 'preferences') { if (method === 'PATCH') admin(); return sources.preferences(id, method === 'PATCH' ? body : undefined); }
     admin();
@@ -269,10 +298,16 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
     if (!Number.isInteger(lead) || lead < 0 || lead > 600) throw new ApiFailure(400, 'invalid-next-episode-lead');
   }
   if (p === '/settings') { if (method === 'PATCH') db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', prof, JSON.stringify({ ...db.settings(prof), ...body, hardwareTranscoding: false })); return { ...db.settings(prof), hardwareTranscoding: false }; }
+  if (method === 'PUT' && parts[0] === 'home' && id === 'continue' && parts[3] === 'hidden') {
+    const mediaId = parts[2];
+    if (!db.get('SELECT id FROM media WHERE id=?', mediaId)) throw new ApiFailure(404, 'media-not-found');
+    catalog.kids.assert(mediaId, prof);
+    return hideContinue(db, groups, prof, mediaId, q);
+  }
   if (p === '/home') {
     // Older devices synced only watched episodes. Repair at most three recent
     // incomplete catalogues once per worker lifetime; failures leave the existing home data available.
-    const repair = db.all(`SELECT e.media_id, MAX(p.updated_at) AS updated FROM progress p
+    const repair = q.cached === '1' ? [] : db.all(`SELECT e.media_id, MAX(p.updated_at) AS updated FROM progress p
       JOIN episodes e ON e.id=p.episode_id JOIN source_media s ON s.media_id=e.media_id
       WHERE p.profile_id=? AND s.detail_at=0 AND p.completed=1
       GROUP BY e.media_id ORDER BY updated DESC LIMIT 3`, prof)
@@ -284,10 +319,11 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
     const read = () => catalog.home(prof, q.type as any, q.providers?.split(','), q.continueScope as any, q.watchlistScope as any, q.titleGrouping === 'false' ? undefined : (recent, candidates) => groups.continueWatching(recent, candidates, prof));
     let home = read();
     const ids = home.rows.flatMap(row => row.items.map(card => card.id)).filter(id => !db.get('SELECT 1 FROM tmdb_links WHERE media_id=?', id));
-    if (tmdb.enabled && ids.length) { await tmdb.ensure([...new Set(ids)], 1500); home = read(); }
-    return { ...home, rows: home.rows.map(r => r.kind === 'watchlist' && q.titleGrouping !== 'false' ? { ...r, items: groups.resolve(r.items.map(c => c.id), prof) } : r) };
+    if (!q.cached && tmdb.enabled && ids.length) { await tmdb.ensure([...new Set(ids)], 1500, 'background'); home = read(); }
+    return { ...home, rows: home.rows.map(r => r.kind === 'watchlist' && q.titleGrouping !== 'false' ? { ...r, items: groups.saved(prof, r.items.map(c => c.id)) } : r) };
   }
   if (p === '/media') { let cards = catalog.cards(prof, q.type as any); if (q.provider) cards = cards.filter(c => c.provider.id === q.provider); if (q.genre) cards = cards.filter(c => c.genres?.includes(q.genre)); if (q.sort === 'title') cards.sort((a,b) => a.title.localeCompare(b.title,'ko')); if (q.sort === 'year') cards.sort((a,b) => (b.year ?? 0) - (a.year ?? 0)); return catalog.page(cards, Number(q.page ?? 1)); }
+  if (p === '/media/popular') return groups.popular(body.lists, prof);
   if (p === '/media/groups/resolve') return groups.resolve(body.ids, prof, body.query);
   if (p === '/media/groups/candidates') return groups.candidates(q.q ?? '', prof);
   if (parts[0] === 'media' && id) {
@@ -299,13 +335,39 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
       return result;
     }
     if (parts[2] === 'metadata') return parts[3] === 'search' ? catalog.kids.candidates(await tmdb.search(q.q), prof) : tmdb.change(id, body);
-    catalog.kids.assert(id, prof); await sources.detail(id); await tmdb.ensureDetail(id, 5000); return catalog.detail(id, prof);
+    catalog.kids.assert(id, prof);
+    if (parts[2] === 'refresh' && method === 'POST') {
+      const errors: string[] = [];
+      try { await sources.detail(id, true); } catch { errors.push('source'); }
+      return { detail: catalog.detail(id, prof), errors };
+    }
+    if (q.cached === '1') return catalog.detail(id, prof);
+    const cached = db.get('SELECT 1 FROM source_episode_snapshots WHERE media_id=?', id);
+    await sources.detail(id);
+    await tmdb.ensureDetail(id, cached ? 0 : 5000);
+    return { ...catalog.detail(id, prof), refreshing: sources.detailRefreshing(id) };
   }
   if (p === '/metadata/status') return { tmdb: tmdb.enabled };
   if (p === '/genres') return [...new Set(catalog.cards(prof, q.type as any).flatMap(c => c.genres ?? []))].sort();
   if (p === '/search') return catalog.search(prof, q.q ?? '');
-  if (p === '/watchlist') return groups.resolve(catalog.watchlist(prof).map(c => c.id), prof);
-  if (parts[0] === 'watchlist') { catalog.kids.assert(id, prof); if (method === 'PUT') db.run('INSERT OR IGNORE INTO watchlist VALUES(?,?,?)', prof, id, now()); else db.run('DELETE FROM watchlist WHERE profile_id=? AND media_id=?', prof, id); return; }
+  if (p === '/watchlist') return watchlistUpdates(db, groups.saved(prof), prof, q.sort);
+  if (parts[0] === 'watchlist' && parts[2] === 'group') {
+    if (!q.savedEdition) throw new ApiFailure(400, 'missing-saved-edition');
+    if (method === 'GET') {
+      const members = groups.savedMembers(prof, id, q.savedEdition);
+      return { grouped: Boolean(members), inWatchlist: members ? members.length > 0 : Boolean(db.get('SELECT 1 FROM watchlist WHERE profile_id=? AND media_id=?', prof, id)) };
+    }
+    if (method !== 'PUT' && method !== 'DELETE') throw new ApiFailure(405, 'method-not-allowed');
+    return groups.changeSaved(prof, id, q.savedEdition, method === 'PUT');
+  }
+  if (parts[0] === 'watchlist' && parts.length === 2) {
+    catalog.kids.assert(id, prof);
+    if (method === 'GET') return { grouped: false, inWatchlist: Boolean(db.get('SELECT 1 FROM watchlist WHERE profile_id=? AND media_id=?', prof, id)) };
+    if (method === 'PUT') db.run('INSERT OR IGNORE INTO watchlist VALUES(?,?,?)', prof, id, now());
+    else if (method === 'DELETE') db.run('DELETE FROM watchlist WHERE profile_id=? AND media_id=?', prof, id);
+    else throw new ApiFailure(405, 'method-not-allowed');
+    return;
+  }
   if (p === '/history') {
     if (q.groupHistory !== undefined && !['true', 'false'].includes(q.groupHistory)) throw new ApiFailure(400, 'invalid-request');
     return catalog.history(prof, Number(q.page ?? 1), q.groupHistory === undefined ? undefined : q.groupHistory === 'true');
@@ -313,9 +375,10 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
   if (parts[0] === 'history' && id === 'media' && parts[2] && method === 'DELETE') { db.run('DELETE FROM progress WHERE profile_id=? AND episode_id IN (SELECT id FROM episodes WHERE media_id=?)', prof, parts[2]); return; }
   if (parts[0] === 'history') { db.run('DELETE FROM progress WHERE profile_id=? AND episode_id=?', prof, id); return; }
   if (p === '/progress') {
-    episode(body.episodeId); if (!Number.isFinite(body.position) || body.position < 0 || !Number.isFinite(body.duration) || body.duration <= 0) throw new ApiFailure(400, 'invalid-progress');
+    const ep = episode(body.episodeId); catalog.kids.assert(ep.media_id, prof); if (!Number.isFinite(body.position) || body.position < 0 || !Number.isFinite(body.duration) || body.duration <= 0) throw new ApiFailure(400, 'invalid-progress');
     const position = Math.min(body.position, body.duration);
-    db.run('INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?,?)', prof, body.episodeId, position, body.duration, +completion(position, body.duration), now()); return episodeProgress(db.get('SELECT * FROM progress WHERE profile_id=? AND episode_id=?', prof, body.episodeId)!);
+    writeViewingProgress(db, prof, ep.media_id, ep.id, position, body.duration, completion(position, body.duration), body.continueVisibility);
+    return episodeProgress(db.get('SELECT * FROM progress WHERE profile_id=? AND episode_id=?', prof, body.episodeId)!);
   }
   if (p === '/playback') return playback(prof, body);
   if (parts[0] === 'playback') { if (method === 'DELETE') sessions.delete(id); return; }
@@ -339,6 +402,10 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
       catch { return { markers: null }; }
     }
     if (parts[2] === 'subtitles') {
+      if (parts[3] === 'choice' && method === 'PUT') {
+        catalog.kids.assert(ep.media_id, prof);
+        return saveSubtitleChoice(db, prof, ep.id, body.choice, body.migrate === true);
+      }
       if (parts[3] === 'translate') return startJob(id, prof, body);
       if (parts[3] === 'translations') return db.all('SELECT payload FROM lite_jobs WHERE episode=? AND profile=?', id, prof).map(r => jobView(JSON.parse(r.payload)).track).filter(Boolean);
       const { refresh: _refresh, ...searchQuery } = q;
@@ -421,7 +488,7 @@ self.onmessage = ({ data }) => {
       inRequest = true;
       await initialize(data.state, data.actor, data.config);
       if (data.cloudShared && data.cloudShared.revision !== shared.revision) { applyShared(data.cloudShared.value); shared = data.cloudShared; sharedBaseline = JSON.stringify(sharedValue()); }
-      if (data.cloudSync) { applyRows(data.cloudSync.rows); syncState.revision = data.cloudSync.revision; }
+      if (data.cloudSync) { applyRows(data.cloudSync.rows); syncState.revision = data.cloudSync.revision; syncState.protocol = data.cloudSync.protocol ?? 1; }
       const before = actor.role === 'admin' ? sharedBaseline : '';
       const result = ['/lite/sync-state','/lite/checkpoint'].includes(data.path) ? null : await dispatch(data.path, data.method ?? 'GET', data.body ?? {}, data.profile);
       collectChanges();

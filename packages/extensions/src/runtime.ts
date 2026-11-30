@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { runExtension } from './vendor/host.mjs';
 import type { MangayomiEntry } from './types.js';
-import { isEmptySourceResult, mangayomiBootstrap, mangayomiDispatch } from './bootstrap.js';
+import { isIncompleteAfterTransportFailure, mangayomiBootstrap, mangayomiDispatch } from './bootstrap.js';
 import { compatibilityHttp, type CompatibilityHttpInput } from './http.js';
 import type { SourceWebViewRequest } from './types.js';
 import { compatibilityHttpPolicy } from './http-options.js';
@@ -185,7 +185,7 @@ export async function invokeMangayomi(input: MangayomiInvocation, transport = co
     throw error;
   })) as { result: unknown; changes: PreferenceValues };
   if (!value || !value.changes || typeof value.changes !== 'object') throw new Error('invalid_source_result');
-  if (lastTransportFailure && isEmptySourceResult(input.action, value.result)) throw new Error(lastTransportFailure);
+  if (lastTransportFailure && isIncompleteAfterTransportFailure(input.action, value.result)) throw new Error(lastTransportFailure);
   validatePreferenceState(value.changes);
   return value;
 }

@@ -1,8 +1,8 @@
 import http from 'node:http';
 import { openState, setupCode } from './state.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { migrateAccounts, accountsService, fail, transaction } from './accounts.mjs';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { migrateAccounts, accountsService, observeSession, sessionEnded, fail, transaction } from './accounts.mjs';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -38,13 +38,16 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
   const needsSetup = () => !database.prepare('SELECT 1 FROM accounts LIMIT 1').get();
   const accounts = accountsService(database, publicUrl.origin, now);
   database.prepare('DELETE FROM sessions WHERE expires <= ?').run(now());
-  const findSession = database.prepare(`SELECT s.*,a.id,a.username,a.role,a.salt,a.hash FROM sessions s JOIN accounts a ON a.id=s.account_id
+  const findSession = database.prepare(`SELECT s.*,a.id,a.username,a.role,a.salt,a.hash,a.session_days FROM sessions s JOIN accounts a ON a.id=s.account_id
     WHERE token_hash=? AND expires>? AND a.disabled=0`);
   const rates = new Map();
   let verifying = 0;
 
   function cookie(name, value, maxAge) {
     return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax${isSecure() ? '; Secure' : ''}${maxAge == null ? '' : `; Max-Age=${maxAge}`}`;
+  }
+  function sceneResetCookie() {
+    return `moa_scene_reset=${randomUUID()}; Path=/; SameSite=Lax; Max-Age=31536000${isSecure() ? '; Secure' : ''}`;
   }
   function cookies(req) {
     return Object.fromEntries((req.headers.cookie ?? '').split(';').map(item => {
@@ -55,7 +58,9 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
   function session(req) {
     const token = cookieValue(req, 'session');
     if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
-    return findSession.get(hash(token), now()) ?? null;
+    const current = findSession.get(hash(token), now());
+    if (current) observeSession(database, current, req.headers['user-agent'], now());
+    return current ?? null;
   }
   function target(value) {
     if (typeof value !== 'string' || value.length > 4096 || !value.startsWith('/') || value.startsWith('//') || /[\\\x00-\x1f]/.test(value)) return '/';
@@ -141,17 +146,20 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
     return ip;
   }
   function issueSession(req, res, user, next, remember) {
+    const days = accounts.get(user.id)?.session_days ?? 365;
     const token = transaction(database, () => {
       const current = accounts.get(user.id);
       if (!current || current.disabled || current.hash !== user.hash) fail(401, 'login-required');
       const old = session(req);
       if (old) database.prepare('DELETE FROM sessions WHERE token_hash=?').run(old.token_hash);
       const token = randomBytes(32).toString('base64url');
-      database.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)').run(hash(token), user.id, now() + (remember ? 365 * DAY : DAY / 2), now(), Number(remember));
+      database.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)').run(hash(token), user.id, now() + (remember ? days * DAY : DAY / 2), now(), Number(remember));
+      observeSession(database, { token_hash: hash(token), refreshed: now() }, req.headers['user-agent'], now());
       database.prepare('UPDATE accounts SET last_login_at=? WHERE id=?').run(now(), user.id);
       return token;
     });
-    return redirect(res, `${PREFIX}continue?next=${encodeURIComponent(target(next))}`, { 'Set-Cookie': [cookie(cookieName('session'), token, remember ? 365 * 86400 : null), cookie(cookieName('csrf'), '', 0)] });
+    return redirect(res, `${PREFIX}continue?next=${encodeURIComponent(target(next))}`, { 'Set-Cookie': [cookie(cookieName('session'), token, remember ? days * 86400 : null), cookie(cookieName('csrf'), '', 0),
+      `moa_login_generation=${randomUUID()}; Path=/; SameSite=Lax${isSecure() ? '; Secure' : ''}${remember ? '; Max-Age=34560000' : ''}`, sceneResetCookie()] });
   }
 
   const handle = (req, res) => context.run({ secure: trustProxy ? req.headers['x-forwarded-proto'] === 'https' : secure }, async () => {
@@ -169,9 +177,9 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
         const current = session(req);
         if (!current) return send(res, 401);
         const headers = { 'X-Moa-Account': current.id, 'X-Moa-Role': current.role, 'X-Moa-Username': encodeURIComponent(current.username) };
-        if (current.remember && now() - current.refreshed >= DAY) {
-          database.prepare('UPDATE sessions SET expires = ?, refreshed = ? WHERE token_hash = ?').run(now() + 365 * DAY, now(), current.token_hash);
-          headers['Set-Cookie'] = cookie(cookieName('session'), cookieValue(req, 'session'), 365 * 86400);
+        if (current.remember && now() - current.refreshed >= Math.min(DAY, current.session_days * DAY / 2)) {
+          database.prepare('UPDATE sessions SET expires = ?, refreshed = ? WHERE token_hash = ?').run(now() + current.session_days * DAY, now(), current.token_hash);
+          headers['Set-Cookie'] = cookie(cookieName('session'), cookieValue(req, 'session'), current.session_days * 86400);
         }
         return send(res, 204, '', headers);
       }
@@ -187,18 +195,15 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
           if (!current) fail(401, 'login-required');
         }
         const path = url.pathname.slice(`${PREFIX}api/`.length);
-        if (path === 'logout' && req.method === 'POST') {
-          database.prepare('DELETE FROM sessions WHERE token_hash=?').run(current.token_hash);
-          return send(res, 204, '', { 'Set-Cookie': cookie(cookieName('session'), '', 0) });
-        }
         const expensive = req.method === 'POST' && (path === 'password' || path.endsWith('/reset-password'));
         if (expensive) { rateLimit(req); verifying++; }
         let result;
         try { result = await accounts.api(req.method, path, current, data, context.getStore().origin); }
         finally { if (expensive) verifying--; }
+        if (result === sessionEnded) return send(res, 204, '', { 'Set-Cookie': [cookie(cookieName('session'), '', 0), sceneResetCookie()], 'X-Moa-Session-Ended': '1' });
         return send(res, result === null ? 204 : path === 'invites' && req.method === 'POST' ? 201 : 200,
           result === null ? '' : JSON.stringify(result), { 'Content-Type': 'application/json; charset=utf-8',
-          ...(path === 'password' ? { 'Set-Cookie': cookie(cookieName('session'), '', 0) } : {}) });
+          ...(path === 'session-settings' && req.method === 'PATCH' && current.remember ? { 'Set-Cookie': cookie(cookieName('session'), cookieValue(req, 'session'), result.days * 86400) } : {}) });
       }
       if (url.pathname === `${PREFIX}setup`) {
         if (!needsSetup()) return send(res, 404, '설정이 이미 완료되었습니다.');
@@ -303,7 +308,7 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
         if (!validCsrf(req, form)) return send(res, 403, '로그인 화면을 다시 열어 주세요.');
         const current = session(req);
         if (current) database.prepare('DELETE FROM sessions WHERE token_hash = ?').run(current.token_hash);
-        return redirect(res, `${PREFIX}login`, { 'Set-Cookie': [cookie(cookieName('session'), '', 0), cookie(cookieName('csrf'), '', 0)] });
+        return redirect(res, `${PREFIX}login`, { 'Set-Cookie': [cookie(cookieName('session'), '', 0), cookie(cookieName('csrf'), '', 0), sceneResetCookie()] });
       }
       return send(res, 404, '페이지를 찾을 수 없습니다.');
     } catch (error) {

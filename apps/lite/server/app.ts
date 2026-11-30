@@ -34,10 +34,10 @@ async function body(req: IncomingMessage) {
   for await (const chunk of req) { length += chunk.length; if (length > MAX_BODY) throw Object.assign(new Error('payload-limit'), { statusCode: 413 }); chunks.push(Buffer.from(chunk)); }
   return Buffer.concat(chunks);
 }
-const safeTmdb = (value: any) => ({ configured: !!(value.token || value.apiKey), source: value.token || value.apiKey ? 'database' : 'none', credentialType: value.token ? 'token' : value.apiKey ? 'apiKey' : null, hasSavedCredential: !!(value.token || value.apiKey) });
+const safeTmdb = (value: any) => ({ configured: !!(value.token || value.apiKey), source: value.token || value.apiKey ? 'database' : 'none', credentialType: value.token ? 'token' : value.apiKey ? 'apiKey' : null, hasSavedCredential: !!(value.token || value.apiKey), ...(value.revision ? { revision: value.revision } : {}) });
 const defaultTranslation = { enabled: true, model: MODEL, batchSize: 120, requestIntervalMs: 1000, retryCount: 2, apiKeys: [] as string[] };
 function translationView(value: any) { const { apiKeys, ...rest } = { ...defaultTranslation, ...value }; return { ...rest, configured: apiKeys.length > 0, keys: apiKeys.map((key: string, index: number) => ({ id: createHash('sha256').update(key).digest('hex').slice(0, 16), label: `키 ${index + 1} · …${key.slice(-4)}` })) }; }
-export function createLiteApplication(options: { store?: DocumentStore; secret?: string; setupCode?: string; origin?: string; dev?: boolean; transport?: typeof sourceHttp; translationFetch?: typeof fetch } = {}) {
+export function createLiteApplication(options: { store?: DocumentStore; secret?: string; setupCode?: string; origin?: string; dev?: boolean; transport?: typeof sourceHttp; tmdbFetch?: typeof fetch; translationFetch?: typeof fetch } = {}) {
   const secret = options.secret ?? process.env.APP_SECRET ?? '', setupCode = options.setupCode ?? process.env.SETUP_CODE ?? '';
   const origin = options.origin ?? process.env.APP_URL ?? (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://127.0.0.1:5180');
   const allowedOrigins = [...new Set([origin, ...[process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL].filter(Boolean).map(host => `https://${host}`)])];
@@ -88,7 +88,8 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         res.writeHead(200, { 'Content-Type': wire.contentType, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' });
         res.end(Buffer.from(wire.bytes, 'base64')); return;
       }
-      const actor = await authenticate(store, req, authCache);
+      const refreshSession = path === '/api/lite/sync' || path === '/api/me';
+      const actor = await authenticate(store, req, authCache, refreshSession ? { res, secure: origin.startsWith('https:') } : undefined);
       if (!actor) { json(res, 401, { error: 'login-required' }); return; }
       let input: any = {}; if (raw.length) { try { input = JSON.parse(raw.toString('utf8')); } catch { json(res, 400, { error: 'invalid-json' }); return; } }
       const admin = () => { if (actor.role !== 'admin') throw Object.assign(new Error('admin-required'), { statusCode: 403 }); };
@@ -109,7 +110,11 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
           const row = await store.get('shared');
           if (row.revision !== input.sharedRevision) shared = row;
         }
-        json(res, 200, { ...result, ...(shared ? { shared } : {}) }); return;
+        const envelope = { ...result, ...(input.protocol === 2 ? { protocol: 2 } : {}) };
+        if (input.protocol === 2 && shared && Buffer.byteLength(JSON.stringify({ ...envelope, shared })) > MAX_BODY) {
+          json(res, 200, { ...envelope, sharedDeferred: true });
+        } else json(res, 200, { ...envelope, ...(shared ? { shared } : {}) });
+        return;
       }
       const purge = /^\/api\/admin\/accounts\/([\w-]{1,80})\/data$/.exec(path);
       if (purge && req.method === 'DELETE') {
@@ -134,7 +139,7 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         admin();
         if (req.method === 'PATCH') {
           if (Object.keys(input).length !== 1 || !(input.clear === true || typeof input.token === 'string' && /^[\w.-]{16,4096}$/.test(input.token) || typeof input.apiKey === 'string' && /^[a-f0-9]{32}$/i.test(input.apiKey))) throw new Error('invalid-request');
-          secrets.tmdb = input.clear ? {} : input;
+          secrets.tmdb = input.clear ? {} : { ...input, revision: secretsRow.revision + 1 };
           if (!await store.compareSet('secrets', secretsRow.revision, encrypt(secrets, secret))) throw new Error('storage-conflict');
         }
         json(res, 200, safeTmdb(secrets.tmdb ?? {})); return;
@@ -145,8 +150,10 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         if (target.origin !== 'https://api.themoviedb.org' || !target.pathname.startsWith('/3/') || target.username || target.password || target.hash) throw new Error('invalid-request');
         const key = secrets.tmdb ?? {}; if (!key.token && !key.apiKey) throw new Error('tmdb-not-configured');
         target.searchParams.delete('api_key'); if (key.apiKey) target.searchParams.set('api_key', key.apiKey);
-        const response = await fetch(target, { headers: { accept: 'application/json', ...(key.token ? { authorization: `Bearer ${key.token}` } : {}) }, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) });
-        json(res, 200, { status: response.status, value: await response.json() }); return;
+        const response = await (options.tmdbFetch ?? fetch)(target, { headers: { accept: 'application/json', ...(key.token ? { authorization: `Bearer ${key.token}` } : {}) }, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) });
+        const retryAfter = response.status === 429 ? response.headers.get('retry-after') : null;
+        if (!response.ok) await response.body?.cancel();
+        json(res, 200, { status: response.status, value: response.ok ? await response.json() : null, ...(retryAfter ? { retryAfter } : {}) }); return;
       }
       if (path === '/api/translation/config') { json(res, 200, translationView(secrets.translation)); return; }
       if (path === '/api/admin/translation/config' && req.method === 'PATCH') {

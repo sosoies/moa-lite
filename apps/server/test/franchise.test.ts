@@ -118,3 +118,24 @@ test('whole edition beats a preferred-source partial cour; noncontiguous parts d
  const p3=media('p3','작품 3기 파트 3',3);p3.seasons=[{number:3,count:2}];
  assert.deepEqual(keys(a,[a,p2,p3]),['s3','s3p2','s3p3']);
 });
+
+test('ambiguous unlinked titles, known empty seasons and side stories do not become season destinations', () => {
+  const current = media('current','Voyage Season 1',1), unrelated = media('other','Voyage Season 2',2);
+  unrelated.link!.id = 2;
+  const ambiguous = media('unlinked','Voyage Season 3');
+  const empty = media('empty','Voyage Season 4',4); empty.knownEmpty = true;
+  const side = media('extra','Voyage 외전 시즌 5',5);
+  assert.deepEqual(keys(current,[current,unrelated,ambiguous,empty,side]),['s1']);
+  const remake = media('remake','Voyage Season 1'); remake.card.year=2025; current.card.year=2010;
+  assert.equal(buildFranchise(current,[current,remake]).seasons[0].mediaId,'current');
+});
+
+test('season re-entry keeps the profile’s watched playable edition ahead of a preferred source', () => {
+  const current = media('one','Voyage Season 1',1), first = media('first','Voyage Season 2',2), viewed = media('viewed','Voyage Season 2',2);
+  for (const item of [first,viewed]) item.seasons=[{number:2,count:12}];
+  viewed.card.provider = {id:'en',name:'English',kind:'mangayomi-js',lang:'en'};
+  viewed.lastWatchedAt = '2026-10-30';
+  assert.equal(buildFranchise(current,[current,first,viewed]).seasons[1].mediaId,'viewed');
+  viewed.knownEmpty = true;
+  assert.equal(buildFranchise(current,[current,first,viewed]).seasons[1].mediaId,'first');
+});

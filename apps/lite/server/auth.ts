@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { SqliteDatabase } from '../sqlite.js';
 import type { DocumentStore } from './documents.js';
 import { createAuthServer as upstreamAuth } from '../../../deploy/auth/server.mjs';
-import { migrateAccounts as migrate } from '../../../deploy/auth/accounts.mjs';
+import { migrateAccounts as migrate, deviceName, observeSession, SEEN_INTERVAL_MS } from '../../../deploy/auth/accounts.mjs';
 const require = createRequire(import.meta.url);
 let sqlPromise: ReturnType<typeof initSqlJs> | undefined;
 export function sqlite() {
@@ -20,6 +20,15 @@ export async function authDatabase(encoded?: string) {
 }
 export function sessionToken(req: IncomingMessage) {
   return /(?:^|;\s*)(?:__Host-)?moa_session=([\w-]{43})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
+}
+const sessionRows = `SELECT a.id,a.username,a.role,a.session_days,s.token_hash,s.expires,s.remember,s.refreshed,d.name,d.last_seen
+  FROM accounts a JOIN sessions s ON s.account_id=a.id LEFT JOIN session_devices d ON d.token_hash=s.token_hash WHERE a.disabled=0`;
+const day = 86_400_000;
+function due(session: any, agent: string | undefined, now: number) {
+  return {
+    seen: session.last_seen == null || now - session.last_seen >= SEEN_INTERVAL_MS || session.name === '브라우저' && deviceName(agent) !== session.name,
+    renew: session.remember && now - session.refreshed >= Math.min(day, session.session_days * day / 2),
+  };
 }
 /** One cache per application instance. A generation prevents in-flight reads restoring revoked state. */
 export class AuthCache {
@@ -41,7 +50,7 @@ export class AuthCache {
             if (state.value) {
               const db = await authDatabase(state.value);
               try {
-                const rows = db.prepare(`SELECT a.id,a.username,a.role,s.token_hash,s.expires FROM accounts a JOIN sessions s ON s.account_id=a.id WHERE a.disabled=0`).all();
+                const rows = db.prepare(sessionRows).all();
                 sessions = new Map(rows.map((row: any) => [String(row.token_hash), row]));
               } finally { db.close(); }
             }
@@ -56,14 +65,38 @@ export class AuthCache {
     return this.sessions;
   }
 }
-export async function authenticate(store: DocumentStore, req: IncomingMessage, cache: AuthCache) {
+export async function authenticate(store: DocumentStore, req: IncomingMessage, cache: AuthCache, response?: { res: ServerResponse; secure: boolean }) {
   const token = sessionToken(req);
   if (!token) return null;
+  const hash = createHash('sha256').update(token).digest('hex');
   const sessions = await cache.read(store);
-  const session = sessions.get(createHash('sha256').update(token).digest('hex'));
+  let session = sessions.get(hash);
   if (!session || session.expires <= Date.now()) return null;
-  const { expires, ...actor } = session; return actor;
+  const agent = req.headers['user-agent'], activity = due(session, agent, Date.now());
+  // The normal sync/me call already establishes activity. Never write auth on ordinary reads or every image request.
+  if (response && (activity.seen || activity.renew)) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const saved = await store.get('auth'), db = await authDatabase(saved.value);
+      try {
+        const now = Date.now();
+        session = db.prepare(sessionRows + ' AND s.token_hash=? AND s.expires>?').get(hash, now);
+        if (!session) return null;
+        const { seen, renew } = due(session, agent, now);
+        if (!seen && !renew) break;
+        if (seen) observeSession(db, session, agent, now);
+        if (renew) db.prepare('UPDATE sessions SET refreshed=?,expires=? WHERE token_hash=?').run(now, now + session.session_days * day, hash);
+        if (await store.compareSet('auth', saved.revision, Buffer.from(db.export()).toString('base64'))) {
+          cache.invalidate();
+          if (renew) response.res.setHeader('Set-Cookie', `${response.secure ? '__Host-' : ''}moa_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${session.session_days * 86400}${response.secure ? '; Secure' : ''}`);
+          break;
+        }
+        if (attempt === 7) throw new Error('storage-conflict');
+      } finally { db.close(); }
+    }
+  }
+  return { id: session.id, username: session.username, role: session.role };
 }
+
 class BufferedResponse {
   statusCode = 200; headers: Record<string, any> = {}; body = Buffer.alloc(0); headersSent = false;
   writeHead(status: number, headers: Record<string, any>) { this.statusCode = status; this.headers = headers; this.headersSent = true; }

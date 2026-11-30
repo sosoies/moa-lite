@@ -16,6 +16,8 @@ export interface FranchiseMedia {
   metadata?: { title?: string; originalTitle?: string; seasons?: Record<string, { episodes?: number; year?: number }> };
   seasons: { number: number; count: number }[];
   group?: string;
+  lastWatchedAt?: string;
+  knownEmpty?: boolean;
 }
 function parsed(m: FranchiseMedia) {
   const inferred = titleGroupSeason(m.title, m.metadata?.title);
@@ -25,7 +27,7 @@ function parsed(m: FranchiseMedia) {
 function regular(m: FranchiseMedia) {
   const p = parsed(m);
   if (m.link?.season === 0 || m.card.type === 'movie' || m.link?.kind === 'movie' || ['movie','ova','special'].includes(p.seasonInfo?.kind || '')) return false;
-  if (/총집|재편집|실사|\b(?:chronicle|recap|live[ -]action|spin[ -]?off)\b/i.test(m.title)) return false;
+  if (/총집|재편집|실사|외전|번외|스핀오프|\b(?:chronicle|recap|live[ -]action|spin[ -]?off)\b/i.test(m.title)) return false;
   const identity = norm(p.identityTitle);
   const titles = [m.metadata?.title, m.metadata?.originalTitle].filter((t): t is string => !!t).map(norm);
   // A named TV arc needs an explicit, accepted season link. A shared parent TV ID alone
@@ -49,11 +51,20 @@ export function buildFranchise(current: FranchiseMedia, media: FranchiseMedia[],
   const base = parsed(current).baseTitle;
   if (!regular(current)) return {title:current.metadata?.title || base,seasons:[],complete};
   const aliases = new Set([base, current.metadata?.title, current.metadata?.originalTitle, current.card.baseTitle].filter((v): v is string => !!v).map(norm));
+  // A shared title can name several unrelated TV series. An unlinked title
+  // cannot choose between conflicting verified identities.
+  const matchingIds = new Set(media.filter(m => m.card.type === current.card.type && regular(m)
+    && aliases.has(norm(parsed(m).identityTitle)) && m.link?.kind === 'tv').map(m => m.link!.id));
   const same = (m: FranchiseMedia) => {
-    if (m.card.type !== current.card.type || !regular(m)) return false;
+    if (m.card.type !== current.card.type || !regular(m) || m.knownEmpty) return false;
+    if (m.card.id === current.card.id) return true;
     if (current.link && m.link) return current.link.kind === 'tv' && m.link.kind === 'tv' && current.link.id === m.link.id;
     // Unlinked subtitles never acquire membership just because baseTitle discards them.
-    return aliases.has(norm(parsed(m).identityTitle));
+    if (matchingIds.size > 1 || !aliases.has(norm(parsed(m).identityTitle))) return false;
+    const season = parsed(m).season ?? 1;
+    const expectedYear = current.metadata?.seasons?.[season]?.year
+      ?? ((parsed(current).season ?? 1) === season ? current.card.year : undefined);
+    return !expectedYear || !m.card.year || expectedYear === m.card.year;
   };
   const candidates = media.filter(same);
   const finalNumbers = new Set(candidates.filter(m=>parsed(m).final && m.link?.season).map(m=>m.link!.season!));
@@ -63,7 +74,7 @@ export function buildFranchise(current: FranchiseMedia, media: FranchiseMedia[],
     const key = m.group || m.card.id, set = groupSources.get(key) || new Set<string>();
     set.add(m.card.provider.id); groupSources.set(key, set);
   }
-  type Row = FranchiseSeason & { groupSize: number; expected?: number };
+  type Row = FranchiseSeason & { groupSize: number; expected?: number; lastWatchedAt?: string };
   const buckets = new Map<string, Row[]>();
   for (const m of candidates) {
     const p = parsed(m), multi = m.seasons.filter(s => s.number > 0).length > 1;
@@ -79,7 +90,7 @@ export function buildFranchise(current: FranchiseMedia, media: FranchiseMedia[],
       const row: Row = { key, label, ...(season != null ? {season} : {}), ...(part ? {part} : {}), ...(final ? {final:true} : {}),
         mediaId:m.card.id, ...(multi || local ? {seasonNumber:entry.number} : {}),
         ...(entry.count > 0 ? {episodeCount:entry.count} : {}), ...(info?.year || m.card.year ? {year:info?.year || m.card.year} : {}),
-        provider:m.card.provider, current:m.card.id === current.card.id,
+        provider:m.card.provider, lastWatchedAt:m.lastWatchedAt, current:m.card.id === current.card.id,
         groupSize:groupSources.get(m.group || m.card.id)?.size || 1, expected:info?.episodes };
       const bucket = buckets.get(key) || []; bucket.push(row); buckets.set(key,bucket);
     }
@@ -101,6 +112,11 @@ export function buildFranchise(current: FranchiseMedia, media: FranchiseMedia[],
   const selected = [...buckets.values()].map(rows => {
     // A proven full season beats an unmarked partial cour; provider preference applies
     // among the full editions. Otherwise it could hide the actual 22-episode option.
+    const watched = rows.filter(row => row.lastWatchedAt && row.episodeCount);
+    if (watched.length) {
+      watched.sort((a,b) => Number(b.current)-Number(a.current) || b.lastWatchedAt!.localeCompare(a.lastWatchedAt!) || a.mediaId.localeCompare(b.mediaId));
+      return {...watched[0], current:rows.some(row => row.current)};
+    }
     const full = rows.filter(isFull), eligible = full.length ? full : rows;
     eligible.sort((a,b) => rank(a)-rank(b) || (b.episodeCount || 0)-(a.episodeCount || 0) || b.groupSize-a.groupSize || a.mediaId.localeCompare(b.mediaId));
     return {...eligible[0], current:rows.some(r=>r.current)};
@@ -112,7 +128,7 @@ export function buildFranchise(current: FranchiseMedia, media: FranchiseMedia[],
     // An unmarked 12-episode cour is not evidence of a whole 22-episode season.
     return !isFull(full);
   }).sort((a,b)=>(a.season ?? Infinity)-(b.season ?? Infinity) || (a.part || 0)-(b.part || 0))
-    .map(({groupSize,expected,...row})=>row);
+    .map(({groupSize,expected,lastWatchedAt,...row})=>row);
   return {title:current.metadata?.title || current.card.baseTitle || base, seasons, complete};
 }
 
@@ -127,8 +143,12 @@ export class Franchises {
     const db = this.catalog.db;
     const mapping = this.groups.mapping(profile);
     const enabled = new Map(db.all('SELECT id,entry FROM source_entries WHERE enabled=1 AND live=0').map(r=>[r.id, JSON.parse(r.entry).lang as string | undefined]));
+    const watched = new Map(db.all(`SELECT e.media_id,MAX(p.updated_at) AS updated FROM progress p
+      JOIN available_episodes e ON e.id=p.episode_id WHERE p.profile_id=? AND (p.position>0 OR p.completed=1)
+      GROUP BY e.media_id`,profile).map(row => [row.media_id,row.updated as string]));
+    const empty = new Set(db.all("SELECT media_id FROM source_episode_snapshots WHERE episode_ids='[]'").map(row => row.media_id));
     const counts = new Map<string, {number:number;count:number}[]>();
-    for (const r of db.all('SELECT media_id,season,COUNT(*) AS n FROM episodes GROUP BY media_id,season')) {
+    for (const r of db.all('SELECT media_id,season,COUNT(*) AS n FROM available_episodes GROUP BY media_id,season')) {
       const list = counts.get(r.media_id) || []; list.push({number:r.season,count:r.n}); counts.set(r.media_id,list);
     }
     return db.all(`SELECT m.*,l.kind,l.tmdb_id,l.season,t.card AS tmdb_card FROM media m
@@ -140,7 +160,7 @@ export class Franchises {
         const seasons = counts.get(r.id) || [];
         return [{ title:r.title, card:{id:r.id,title:r.title,type:r.type,
           provider:{...provider,...(enabled.get(provider.id) ? {lang:enabled.get(provider.id)} : {})},year:meta.year,
-          episodeCount:seasons.reduce((n,s)=>n+s.count,0)}, group:mapping.get(r.id), seasons,
+          episodeCount:seasons.reduce((n,s)=>n+s.count,0)}, group:mapping.get(r.id), seasons, knownEmpty:empty.has(r.id), lastWatchedAt:watched.get(r.id),
           ...(r.tmdb_id != null ? {link:{id:r.tmdb_id,kind:r.kind,season:r.season ?? undefined}} : {}),
           ...(r.tmdb_card ? {metadata:JSON.parse(r.tmdb_card)} : {}) }];
       });

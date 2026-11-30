@@ -22,6 +22,7 @@ export function migrateAccounts(db, credentials, now) {
       uses INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0,
       created_by TEXT NOT NULL, created_at INTEGER NOT NULL);`);
   transaction(db, () => {
+    if (!db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === 'session_days')) db.exec('ALTER TABLE accounts ADD COLUMN session_days INTEGER NOT NULL DEFAULT 365');
     if (!db.prepare("SELECT 1 FROM auth_migrations WHERE id='accounts-v1'").get()) {
       for (const user of credentials.users ?? []) db.prepare('INSERT INTO accounts(id,username,salt,hash,role,created_at) VALUES(?,?,?,?,?,?)')
         .run(randomUUID(), user.username, user.salt, user.hash, 'admin', now());
@@ -32,9 +33,16 @@ export function migrateAccounts(db, credentials, now) {
     db.exec(`CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
       expires INTEGER NOT NULL, refreshed INTEGER NOT NULL, remember INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);`);
+      CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
+      CREATE TABLE IF NOT EXISTS session_devices (
+        id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE REFERENCES sessions(token_hash) ON DELETE CASCADE,
+        name TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, device_id TEXT);`);
+    const device = db.prepare('INSERT INTO session_devices(id,token_hash,name,created_at,last_seen) VALUES(?,?,?,?,?)');
+    for (const session of db.prepare('SELECT s.token_hash,s.refreshed FROM sessions s LEFT JOIN session_devices d ON d.token_hash=s.token_hash WHERE d.id IS NULL').all()) device.run(randomUUID(), session.token_hash, '브라우저', session.refreshed, session.refreshed);
   });
 }
+export const sessionEnded = Symbol('session ended');
+
 export function accountsService(db, origin, now) {
   const get = id => db.prepare('SELECT * FROM accounts WHERE id=?').get(id);
   const invalidate = id => db.prepare('DELETE FROM sessions WHERE account_id=?').run(id);
@@ -92,9 +100,36 @@ export function accountsService(db, origin, now) {
   }
   async function api(method, path, actor, body, requestOrigin = origin) {
     if (method === 'GET' && path === 'me') return accountView(actor);
+    if (path === 'session-settings' && method === 'GET') return { days: actor.session_days };
+    if (path === 'session-settings' && method === 'PATCH') return transaction(db, () => {
+      if (Object.keys(body).length !== 1 || !Number.isInteger(body.days) || body.days < 1 || body.days > 365) fail(400, 'invalid-request');
+      db.prepare('UPDATE accounts SET session_days=? WHERE id=?').run(body.days, actor.id);
+      const expires = now() + body.days * 86400000;
+      db.prepare('UPDATE sessions SET expires=MIN(expires,?) WHERE account_id=? AND remember=1').run(expires, actor.id);
+      db.prepare('UPDATE sessions SET expires=?,refreshed=? WHERE token_hash=? AND remember=1').run(expires, now(), actor.token_hash);
+      return { days: body.days };
+    });
+    if (path === 'sessions' && method === 'GET') return db.prepare(`SELECT d.*,s.expires FROM session_devices d JOIN sessions s ON s.token_hash=d.token_hash
+      WHERE s.account_id=? AND s.expires>? ORDER BY d.last_seen DESC,d.id`).all(actor.id, now()).map(row => ({
+      id: row.id, name: row.name, current: row.token_hash === actor.token_hash, createdAt: row.created_at, lastSeen: row.last_seen, expiresAt: row.expires, deviceId: row.device_id,
+    }));
+    if (path === 'logout' && method === 'POST') {
+      db.prepare('DELETE FROM sessions WHERE token_hash=?').run(actor.token_hash);
+      return sessionEnded;
+    }
+    if (path === 'sessions' && method === 'DELETE') {
+      db.prepare('DELETE FROM sessions WHERE account_id=? AND token_hash<>?').run(actor.id, actor.token_hash);
+      return null;
+    }
+    const device = /^sessions\/([a-f0-9-]{36})$/.exec(path);
+    if (device && method === 'DELETE') {
+      const deleted = db.prepare('DELETE FROM sessions WHERE account_id=? AND token_hash=(SELECT token_hash FROM session_devices WHERE id=?) RETURNING token_hash').get(actor.id, device[1]);
+      if (!deleted) fail(404, 'session-not-found');
+      return deleted.token_hash === actor.token_hash ? sessionEnded : null;
+    }
     if (method === 'POST' && path === 'password') {
       if (!await verify(actor, body.current)) fail(400, 'incorrect-password');
-      await changePassword(actor, body.next); return null;
+      await changePassword(actor, body.next); return sessionEnded;
     }
     if (actor.role !== 'admin') fail(403, 'admin-required');
     if (path === 'invites' && method === 'GET') return db.prepare('SELECT * FROM invites ORDER BY created_at DESC,id').all().map(row => inviteView(row, requestOrigin));
@@ -144,4 +179,22 @@ export function accountsService(db, origin, now) {
     fail(404, 'not-found');
   }
   return { get, verify, join, setup, api };
+}
+
+
+export const SEEN_INTERVAL_MS = 60 * 60 * 1000;
+export function deviceName(agent = '') {
+  const ua = String(agent).slice(0, 512);
+  const os = /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iOS' : /Windows/i.test(ua) ? 'Windows' : /Macintosh/i.test(ua) ? 'macOS' : /Tizen|Web0S|WebOS|SMART-TV/i.test(ua) ? 'TV' : /Linux/i.test(ua) ? 'Linux' : '';
+  const browser = /Edg[A-Za-z]*\//.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '브라우저';
+  return [browser, os].filter(Boolean).join(' · ');
+}
+export function observeSession(db, session, agent, now) {
+  const device = db.prepare('SELECT name,last_seen FROM session_devices WHERE token_hash=?').get(session.token_hash);
+  const name = deviceName(agent);
+  if (!device) {
+    db.prepare('INSERT INTO session_devices(id,token_hash,name,created_at,last_seen) VALUES(?,?,?,?,?)').run(randomUUID(), session.token_hash, name, session.refreshed, now);
+  } else if (now - device.last_seen >= SEEN_INTERVAL_MS || device.name === '브라우저' && name !== device.name) {
+    db.prepare('UPDATE session_devices SET last_seen=?,name=? WHERE token_hash=?').run(now, device.name === '브라우저' ? name : device.name, session.token_hash);
+  }
 }

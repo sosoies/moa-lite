@@ -2,11 +2,12 @@ import { AboutPage } from './pages/AboutPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
 import { ConnectorPage } from './pages/ConnectorPage';
 import { RemoteAccessPage } from './pages/RemoteAccessPage';
+import { useBrowsingPosition } from "./lib/browsing-position";
 import { installPlaybackFullscreen } from "./lib/playback-fullscreen";
 import { installRemoteNavigation } from "./lib/remote";
 import { StrictMode, useEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Navigate, RouterProvider, useNavigate, useParams } from "react-router-dom";
+import { createBrowserRouter, Navigate, Outlet, RouterProvider, useNavigate, useParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AppShell } from "./components/AppShell";
 import { GenrePage, HomePage } from "./pages/HomePage";
@@ -17,7 +18,7 @@ import { LibraryPage, SettingsPage } from "./pages/AdminPages";
 import { SourcesPage, SourceBrowsePage } from "./pages/SourcesPage";
 import { WatchPage } from "./pages/WatchPage";
 import { AccountsPage } from "./pages/AccountsPage";
-import { useMe } from "./api/queries";
+import { refreshCachedCatalog, useMe } from "./api/queries";
 import { EmptyState } from "./components/ui";
 import { ApiError, currentProfileId } from "./lib/api";
 import type { MediaType } from "@moa/shared";
@@ -37,6 +38,28 @@ const queryClient = new QueryClient({
   }
 });
 if (import.meta.env.VITE_MOA_LITE === '1') window.addEventListener('moa-lite:changed', () => { void queryClient.invalidateQueries(); });
+
+if (import.meta.env.VITE_MOA_LITE === '1') window.addEventListener('moa:catalog-synced', event => {
+  const tables = (event as CustomEvent<{ tables: string[] }>).detail?.tables ?? [];
+  const changed = (...names: string[]) => names.some(name => tables.includes(name));
+  const profile = currentProfileId();
+  if (changed('profiles')) void queryClient.invalidateQueries({ queryKey: ['profiles'] });
+  if (changed('profiles', 'settings')) void queryClient.invalidateQueries({ queryKey: ['settings'] });
+  if (changed('profiles', 'settings', 'progress', 'episodes', 'media', 'tmdb_links')) void queryClient.invalidateQueries({ queryKey: ['history', profile] });
+  if (changed('profiles', 'watchlist', 'progress', 'episodes', 'media', 'lite_catalog_marks', 'title_group_overrides', 'tmdb_links')) {
+    void queryClient.invalidateQueries({ queryKey: ['watchlist', profile] });
+  }
+  if (changed('profiles', 'settings', 'watchlist', 'progress', 'continue_visibility', 'episodes', 'media', 'lite_catalog_marks', 'title_group_overrides', 'tmdb_links')) {
+    refreshCachedCatalog(queryClient, ['home']);
+  }
+  if (changed('profiles', 'progress', 'episodes', 'media', 'lite_catalog_marks', 'tmdb_links')) {
+    refreshCachedCatalog(queryClient, ['media']);
+  }
+  if (changed('profiles', 'title_group_overrides', 'tmdb_links')) {
+    void queryClient.invalidateQueries({ queryKey: ['title-group'] });
+    void queryClient.invalidateQueries({ queryKey: ['grouped-cards'] });
+  }
+});
 
 /** Every app route needs a chosen profile; the server also enforces it. */
 function RequireProfile({ children }: { children: ReactNode }) {
@@ -60,7 +83,12 @@ function GenreRoute({ type }: { type?: MediaType }) {
   return <GenrePage type={type} genre={decodeURIComponent(genre)} />;
 }
 
-const router = createBrowserRouter([
+function BrowsingLayout() {
+  useBrowsingPosition();
+  return <Outlet />;
+}
+
+const router = createBrowserRouter([{ element: <BrowsingLayout />, children: [
   { path: "/profiles", element: <ProfilesPage /> },
   { path: "/watch/:episodeId", element: <RequireProfile><WatchPage /></RequireProfile> },
   { path: "/play/:id", element: <RequireProfile><PlayRedirect /></RequireProfile> },
@@ -95,7 +123,7 @@ const router = createBrowserRouter([
       { path: "*", element: <Navigate to="/" replace /> }
     ]
   }
-]);
+]}]);
 if (import.meta.env.VITE_MOA_LITE === '1') {
   const { cancelPendingReads } = await import('../../lite/client/index');
   let locationKey = router.state.location.key;

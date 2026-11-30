@@ -1,3 +1,4 @@
+import { finishLoginSession, requestSession } from './login-session';
 import { PROFILE_HEADER } from "@moa/shared";
 
 export const hasLoginGate = document.querySelector('meta[name="moa-auth"]')?.getAttribute("content") === "enabled";
@@ -28,11 +29,18 @@ export class ApiError extends Error {
 
 type Json = Record<string, unknown> | unknown[];
 
-type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean };
+type ApiInit = { method?: string; body?: Json; signal?: AbortSignal; keepalive?: boolean; endingCurrentSession?: boolean };
 export const api = <T>(path: string, init: ApiInit = {}) => request<T>(`/api${path}`, init, false);
 export const authApi = <T>(path: string, init: ApiInit = {}) => request<T>(`/__moa/api${path}`, init, true);
 
+export function finishLogout(next?: string) {
+  return finishLoginSession(next, import.meta.env.VITE_MOA_LITE === '1'
+    ? async () => (await import('../../../lite/client/index')).afterLogout()
+    : undefined);
+}
+
 async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T> {
+  const generation = requestSession();
   const headers: Record<string, string> = { Accept: "application/json" };
   const profile = currentProfileId();
   if (profile && !auth) headers[PROFILE_HEADER] = profile;
@@ -40,11 +48,12 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
   if (auth) headers['X-Moa-Request'] = '1';
   const body = init.body ?? (auth && mutation ? {} : undefined);
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (import.meta.env.VITE_MOA_LITE === '1' && auth && path.endsWith('/logout')) {
+  if (import.meta.env.VITE_MOA_LITE === '1' && auth && (init.endingCurrentSession || path.endsWith('/logout'))) {
     await (await import('../../../lite/client/index')).beforeLogout();
   }
   const transport = import.meta.env.VITE_MOA_LITE === '1' && !auth
     ? (await import('../../../lite/client/index')).liteFetch : fetch;
+  if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
   const response = await transport(path, {
     method: init.method ?? "GET",
     headers,
@@ -53,14 +62,19 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
     keepalive: init.keepalive,
     credentials: "same-origin"
   });
-  if (import.meta.env.VITE_MOA_LITE === '1' && auth && path.endsWith('/logout') && response.ok) (await import('../../../lite/client/index')).afterLogout();
+  if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
+  if (auth && response.ok && response.headers.get('X-Moa-Session-Ended') === '1') {
+    await finishLogout();
+    return undefined as T;
+  }
   if (response.status === 204) return undefined as T;
   const data = await response.json().catch(() => ({}));
+  if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
   if (!response.ok) {
     if (response.status === 401 && data?.error === "login-required") {
-      window.location.replace(`/__moa/login?next=${encodeURIComponent(location.pathname + location.search + location.hash)}`);
+      void finishLogout(location.pathname + location.search + location.hash);
     }
-    if (response.status === 401 && data?.error === "profile-required") {
+    if (response.status === 401 && profile === currentProfileId() && data?.error === "profile-required") {
       setCurrentProfileId(null);
       window.dispatchEvent(new Event("moa:profile-required"));
     }

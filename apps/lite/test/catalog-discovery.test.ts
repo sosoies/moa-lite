@@ -40,3 +40,33 @@ test('WASM home groups the latest progress with the preferred card and scopes hi
     calls.mock.resetCalls();catalog.search('p','Cached 999');assert.equal(calls.mock.callCount(),1);
   } finally { await sources.close(); database.close(); }
 });
+
+test('WASM search ranks stored titles and aliases before genre-only hits and never offers a genre as a manual merge candidate', async () => {
+  const database = new SqliteDatabase(await initSqlJs()), db = new Store('.', database as any);
+  try {
+    const catalog = new Catalog(db);
+    new Sources(db, catalog);
+    const groups = new TitleGroups(catalog);
+    db.run("INSERT INTO profiles(id,name,color,kids,created_at) VALUES('viewer','Viewer','blue',0,'2026')");
+    const add = (id: string, title: string, meta: Record<string, unknown> = {}) =>
+      db.run('INSERT INTO media VALUES(?,NULL,?,?,?,?)', id, title, 'movie', JSON.stringify(meta), '2026');
+    add('title', 'Sci Fi Edition');
+    add('alias', 'An Edition', { altTitles: ['SCI-FI'] });
+    add('original', 'Original', { originalTitle: 'Sci Fi' });
+    add('genre', 'Genre only', { genres: ['Sci Fi'] });
+    add('linked', 'Stored genres');
+    db.run("INSERT INTO tmdb_links VALUES('linked','movie',9,NULL,'manual',100,0)");
+    db.run("INSERT INTO tmdb_titles VALUES('movie',9,?,'{}',0)", JSON.stringify({ title: 'Stored genres', genres: ['Sci Fi'] }));
+    for (const [id, enabled, code] of [['on', 1, 'fixture'], ['off', 0, 'fixture'], ['uninstalled', 1, null]] as const) {
+      db.run('INSERT INTO source_entries(id,repository,entry,code,enabled) VALUES(?,?,?,?,?)', id, 'fixture', '{}', code, enabled);
+      add(id, 'Sci-fi source', { provider: { id, name: id, kind: 'extension' } });
+    }
+    const find = () => catalog.search('viewer', 'ＳＣＩ-ＦＩ').groups.flatMap(group => group.items);
+    assert.deepEqual(find().map(card => card.id), ['alias', 'original', 'title', 'genre', 'linked', 'on']);
+    assert.deepEqual(find().filter(card => card.genreMatch).map(card => card.id), ['genre', 'linked']);
+    const candidates = groups.candidates('Sci Fi', 'viewer').map(card => card.id);
+    for (const expected of ['title', 'original', 'alias', 'on']) assert(candidates.includes(expected));
+    for (const excluded of ['genre', 'linked', 'off']) assert(!candidates.includes(excluded));
+    assert.deepEqual(groups.candidates('   ', 'viewer'), []);
+  } finally { database.close(); }
+});

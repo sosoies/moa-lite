@@ -1,3 +1,4 @@
+import { recordPlayback } from './preview-fragments';
 import type Hls from "hls.js";
 import { preferredResolutionIndex } from "@moa/shared";
 import type { ClientCapabilities, PlaybackSession, SubtitleTrack } from "@moa/shared";
@@ -52,7 +53,9 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
   }
 
   const { default: HlsClass } = await import("hls.js");
+  const recorded = !session.live && session.mode === "direct" ? recordPlayback(session.sessionId,HlsClass.DefaultConfig.loader) : undefined;
   const hls: Hls = new HlsClass({
+    ...(recorded && {loader:recorded.loader}),
     startPosition: session.live ? -1 : start,
     maxBufferLength: 30,
     maxMaxBufferLength: 120,
@@ -80,7 +83,7 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
   hls.loadSource(session.url);
   hls.attachMedia(video);
   return {
-    destroy() { hls.destroy(); },
+    destroy() { hls.destroy(); recorded?.release(); },
     levels: () => hls.levels.map((level, index) => ({ index, height: level.height })),
     level: () => hls.manualLevel,
     setLevel(index) { manualChoice = true; hls.currentLevel = index; },

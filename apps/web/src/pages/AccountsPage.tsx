@@ -1,3 +1,4 @@
+import { LoginDevices } from '../components/LoginDevices';
 import { Check, ChevronRight, Copy, KeyRound, Link2, Plus, Share2, ShieldCheck, Trash2, UserRound, Users, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useEffect, useState } from "react";
@@ -5,7 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AccountSummary, Invite } from "@moa/shared";
 import { useMe } from "../api/queries";
 import { Button, EmptyState, IconButton, Skeleton } from "../components/ui";
-import { ApiError, api, authApi } from "../lib/api";
+import { ApiError, api, authApi, finishLogout } from "../lib/api";
 import { cx } from "../lib/format";
 
 const INVITES = ["auth-invites"] as const;
@@ -211,8 +212,8 @@ function PasswordSheet({ onClose }: { onClose: () => void }) {
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const change = useMutation({
-    mutationFn: () => authApi("/password", { method: "POST", body: { current, next } }),
-    onSuccess: () => window.location.assign("/__moa/login")
+    mutationFn: () => authApi("/password", { method: "POST", endingCurrentSession: true, body: { current, next } }),
+    onSuccess: () => finishLogout()
   });
   const mismatch = confirm.length > 0 && next !== confirm;
   const valid = current && next.length >= 8 && next === confirm;
@@ -233,23 +234,27 @@ function PasswordSheet({ onClose }: { onClose: () => void }) {
 }
 
 export async function logout() {
-  try { await authApi("/logout", { method: "POST" }); } finally { window.location.assign("/__moa/login"); }
+  await authApi("/logout", { method: "POST" });
+  await finishLogout();
 }
 
 /** Shown at the top of Settings when the app sits behind the login gateway. */
 export function AccountSection() {
   const me = useMe();
   const [password, setPassword] = useState(false);
+  const signOut = useMutation({ mutationFn: logout });
   if (!me.data) return null;
   const admin = me.data.role === "admin";
   return <section className="settings-group">
     <h2>계정</h2>
     <div className="settings-card">
       <div className="setting"><span className="setting-icon">{admin ? <ShieldCheck size={20} /> : <UserRound size={20} />}</span><div><b>{me.data.username}</b><small>{admin ? "관리자" : "일반 계정"} · 프로필 최대 5개</small></div>
-        <Button variant="ghost" onClick={() => void logout()}>로그아웃</Button></div>
+        <Button variant="ghost" disabled={signOut.isPending} onClick={() => signOut.mutate()}>로그아웃</Button></div>
       <button className="setting setting-link" onClick={() => setPassword(true)}><span className="setting-icon"><KeyRound size={20} /></span><div><b>비밀번호 변경</b><small>모든 기기에서 다시 로그인해야 해요.</small></div><ChevronRight size={18} /></button>
       {admin && <Link to="/accounts" className="setting setting-link"><span className="setting-icon"><Users size={20} /></span><div><b>계정과 초대</b><small>초대 코드 만들기, 계정 관리</small></div><ChevronRight size={18} /></Link>}
     </div>
+    {signOut.isError && <p className="settings-error" role="alert">로그아웃하지 못했어요. 다시 시도해 주세요.</p>}
+    <LoginDevices accountId={me.data.id} />
     {password && <PasswordSheet onClose={() => setPassword(false)} />}
   </section>;
 }

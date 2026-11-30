@@ -26,6 +26,10 @@ const detailSource = `
     const client = new Client();
     const response = await client.get('https://fixture.example.org/detail-state');
     if (response.statusCode === 503) return { ...detail, chapters: [] };
+    if (response.body === 'partial') {
+      try { await client.get('https://fixture.example.org/detail-denied'); } catch {}
+      return { ...detail, chapters: detail.chapters.slice(0, 1) };
+    }
     if (response.body === 'retry') {
       try { await client.get('https://fixture.example.org/detail-denied'); } catch {}
       await client.get('https://fixture.example.org/detail-recovered');
@@ -34,7 +38,7 @@ const detailSource = `
     return detail;
   };
 `;
-let detailState: 'ok' | 'failed' | 'retry' = 'ok';
+let detailState: 'ok' | 'failed' | 'partial' | 'retry' = 'ok';
 const reviewTransport = async (input: any, signal: AbortSignal): Promise<any> => {
   if (input.url.endsWith('/source.js')) { const bytes = Buffer.from(reviewSource + detailSource); return {statusCode:200,contentType:'text/plain',headers:{},bytes:bytes.toString('base64'),size:bytes.length}; }
   if (input.url.endsWith('/detail-denied')) throw new Error('source_connection_failed');
@@ -126,12 +130,32 @@ try {
   const beforeFailure = await snapshot(true);
   assert.equal(beforeFailure.episode_count, 2);
   detailState = 'failed';
-  await assert.rejects(api(a, '/media/' + otherMedia), /source-http-failed|source_http_failed/);
-  assert.deepEqual(await snapshot(), beforeFailure);
+  const cached = await api(a, '/media/' + otherMedia);
+  const oldIds = cached.seasons[0].episodes.map((episode: any) => episode.id);
+  assert.equal(oldIds.length, 2);
+  const refreshDetail = () => api(a, '/media/' + otherMedia + '/refresh', {});
+  for (const outcome of ['failed', 'partial'] as const) {
+    detailState = outcome;
+    const result = await refreshDetail();
+    assert.deepEqual(result.errors, ['source']);
+    assert.deepEqual(result.detail.seasons[0].episodes.map((episode: any) => episode.id), oldIds);
+    assert.deepEqual(await snapshot(), beforeFailure);
+  }
+  await api(a, '/progress', { episodeId: oldIds[0], position: 75, duration: 1200 });
   detailState = 'retry';
-  await api(a, '/media/' + otherMedia);
+  const empty = await refreshDetail();
+  assert.deepEqual(empty.errors, []);
+  assert.equal(empty.detail.seasons.flatMap((season: any) => season.episodes).length, 0);
   assert.equal((await snapshot()).episode_count, 0);
+  await assert.rejects(api(a, '/playback', { episodeId: oldIds[0] }), /episode-not-found/);
+  assert((await api(a, '/history')).items.some((item: any) => item.episode.id === oldIds[0] && item.episode.unavailable));
   detailState = 'ok';
+  const recovered = await refreshDetail();
+  assert.deepEqual(recovered.errors, []);
+  assert.deepEqual(recovered.detail.seasons[0].episodes.map((episode: any) => episode.id), oldIds);
+  assert(recovered.detail.episodesUpdatedAt > 0);
+  assert.equal((await api(a, '/history')).items.find((item: any) => item.episode.id === oldIds[0]).episode.unavailable, undefined);
+  await api(a, '/history/media/' + otherMedia, undefined, 'DELETE');
   console.log('PASS swallowed detail HTTP failure keeps the episode snapshot and freshness; a successful retry can record zero episodes');
   const episodeId = detail.seasons[0].episodes[0].id;
 

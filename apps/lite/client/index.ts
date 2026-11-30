@@ -1,10 +1,12 @@
+import { finishLoginSession, loginGeneration, requestSession } from '../../web/src/lib/login-session.js';
 import { translationRetry, translationDelay } from './translation-retry';
 import { materializeInline, releaseInline, releaseAllInline } from './inline-playback';
 export { getConnectorStatus, onConnectorStatusChange, type ConnectorStatus } from './connector';
 import { PROFILE_HEADER, type Account } from '@moa/shared';
 import { accountLock, readState, writeState } from './storage';
 import { connectorAvailable, connectorHttp, prepareMedia, releaseMedia, releaseAllMedia } from './connector';
-import { syncOrder } from '../sync-schema';
+import { exchangeSyncBatch, hasSendableChanges } from './sync-batch';
+import type { SyncChange } from '../sync-schema';
 import { restoreImageTickets, persistImageTickets, clearImageTickets } from './image-cache';
 let actor: Account | undefined, config: any, configAt = 0, sequence = 0, worker: Worker | undefined;
 const jobs = new Map<string, AbortController>(), hostRequests = new Map<number, AbortController>();
@@ -24,9 +26,15 @@ function scheduleSync(delay = 1500, force = true) {
   syncTimer = setTimeout(() => { void backgroundSync(force); }, delay);
 }
 export async function cloud(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal): Promise<any> {
+  const generation = requestSession();
   const response = await fetch('/api' + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, credentials: 'same-origin', signal });
+  if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
   if (response.status === 204) return;
   const value = await response.json();
+  if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
+  if (response.status === 401 && value.error === 'login-required') {
+    void finishLoginSession(location.pathname + location.search + location.hash, () => afterLogout());
+  }
   if (value.error === 'account-changed') { resetRuntime(); window.dispatchEvent(new Event('moa:profile-required')); }
   if (!response.ok) throw Object.assign(new Error(value.error ?? 'http-error'), { code: value.error, status: response.status, retryAfter: value.retryAfter });
   return value;
@@ -96,22 +104,32 @@ export async function synchronize(force = true): Promise<void> {
     let state = await readState(account.id);
     const pending = state?.sync?.pending ?? {};
     if (!force && !Object.keys(pending).length && !state?.shared?.pending && Date.now() - (state?.syncedAt ?? 0) < 60000) { lastSync = state.syncedAt; return; }
+    const tables = new Set<string>();
+    let sharedChanged = false;
     for (let round = 0; round < 40; round++) {
       checkAccount();
-      const changes = (Object.values(pending) as any[]).sort((a, b) => syncOrder(a.key) - syncOrder(b.key)).slice(0, 100);
-      const response = await cloud('/lite/sync', { accountId: account.id, since: state?.sync?.revision ?? 0, changes, sharedRevision: state?.shared?.revision ?? 0 });
+      const { response, submitted } = await exchangeSyncBatch(state, account.id, Object.values(pending), body => cloud('/lite/sync', body));
+      if (response.sharedDeferred) response.shared = await cloud('/lite/shared');
       checkAccount();
       const result = await command('/lite/sync-state', 'GET', {}, state, undefined, response, response.shared);
       state = result.state; await writeState(account.id, state);
-      for (const change of changes as any[]) delete pending[change.key];
-      if (changes.length < 100) break;
+      for (const key of Object.keys(response.rows)) tables.add(JSON.parse(key)[0]);
+      sharedChanged ||= Boolean(response.shared);
+      for (const change of submitted) delete pending[change.key];
+      if (!hasSendableChanges(Object.values(pending) as SyncChange[], response.protocol)) break;
     }
     checkAccount();
     if (account.role === 'admin' && state.shared?.pending) {
       await cloud('/lite/shared', { revision: state.shared.revision, value: state.shared.pending }, 'PUT');
+      sharedChanged = true;
       state.shared = { revision: state.shared.revision + 1, value: state.shared.pending }; await writeState(account.id, state);
     }
-    lastSync = state.syncedAt = Date.now(); await writeState(account.id, state); channel?.postMessage({ accountId: account.id });
+    lastSync = state.syncedAt = Date.now(); await writeState(account.id, state);
+    if (tables.size || sharedChanged) {
+      const update = { accountId: account.id, tables: [...tables], sharedChanged };
+      notifySync(update);
+      channel?.postMessage(update);
+    }
   }).finally(() => { syncing = undefined; });
 }
 const imageTickets = new Map<string, {url: string; expires: number}>();
@@ -187,9 +205,12 @@ export async function liteFetch(path: string, init: RequestInit): Promise<Respon
     const endpoint = path.replace(/^\/api/, '');
     if (endpoint.startsWith('/playback/') && init.method === 'DELETE') { releaseMedia(endpoint.split('/')[2]); releaseInline(endpoint.split('/')[2]); }
     if (remote.test(endpoint)) {
+      const generation = requestSession();
       const response = await fetch(path, init);
+      if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
       if (endpoint === '/me' && response.ok && actor) {
         const current = await response.clone().json();
+        if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
         if (current.id !== actor.id || current.role !== actor.role) { resetRuntime(); window.dispatchEvent(new Event('moa:profile-required')); }
       }
       if (response.ok && init.method === 'PATCH' && endpoint.startsWith('/admin/')) configAt = 0;
@@ -209,20 +230,27 @@ export async function liteFetch(path: string, init: RequestInit): Promise<Respon
     if (endpoint.startsWith('/playback/') && method === 'DELETE') { releaseMedia(endpoint.split('/')[2]); releaseInline(endpoint.split('/')[2]); }
     if (value?.state && ['queued', 'running'].includes(value.state) && value.id) runTranslation(value.id, profile);
     if (endpoint === '/progress') scheduleSync(10000);
-    else if (method !== 'GET') scheduleSync();
+    else if (method !== 'GET' && endpoint !== '/media/popular' && endpoint !== '/media/groups/resolve' && !/^\/sources\/[^/]+\/browse(?:\?|$)/.test(endpoint)) scheduleSync();
     else if (Date.now() - lastSync > 60000) scheduleSync(1500, false);
     if (endpoint.startsWith('/playback/') && method === 'DELETE') void synchronize().catch(() => {});
     return value === undefined ? new Response(null, { status: 204 }) : new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
   } catch (error: any) { return new Response(JSON.stringify({ error: error.code ?? error.message ?? 'runtime-error' }), { status: error.status ?? 502, headers: { 'Content-Type': 'application/json' } }); }
 }
-let logoutAccountId: string | undefined;
+const documentLogin = loginGeneration();
 export async function beforeLogout() {
-  logoutAccountId = actor?.id;
-  clearTimeout(syncTimer); for (const abort of jobs.values()) abort.abort();
-  await synchronize().catch(() => {});
-  resetRuntime();
+  // Preserve offline changes when this browser explicitly ends its own login.
+  if (actor) await synchronize().catch(() => {});
 }
-export function afterLogout() { channel?.postMessage({logoutAccountId}); logoutAccountId = undefined; }
+export async function afterLogout(account = actor?.id ?? localStorage.getItem('moa-lite.account'), broadcast = true) {
+  if (account && account !== localStorage.getItem('moa-lite.account')) return;
+  if (broadcast) channel?.postMessage({ logoutAccountId: account, previous: documentLogin, generation: loginGeneration() });
+  window.dispatchEvent(new CustomEvent('moa:session-ended', { detail: { accountId: account } }));
+  resetRuntime();
+  if (account) {
+    clearImageTickets(account);
+    await (await import('../../web/src/player/subtitle-file-cache')).forgetSubtitleFiles(account);
+  }
+}
 function resetRuntime() {
   syncFailures = 0; syncRetryAt = 0; lastSync = 0;
   if (actor) clearImageTickets(actor.id);
@@ -237,10 +265,17 @@ setInterval(() => { if (document.visibilityState === 'visible') void backgroundS
 document.addEventListener('visibilitychange', () => { void backgroundSync(); });
 window.addEventListener('online', () => { syncRetryAt = 0; void backgroundSync(true); });
 window.addEventListener('pagehide', () => { for (const abort of jobs.values()) abort.abort(); void synchronize().catch(() => {}); });
+function notifySync(update: { tables?: string[]; sharedChanged?: boolean }) {
+  if (!update.tables || update.sharedChanged) window.dispatchEvent(new Event('moa-lite:changed'));
+  else window.dispatchEvent(new CustomEvent('moa:catalog-synced', { detail: { tables: update.tables } }));
+}
 channel?.addEventListener('message', event => {
-  if (event.data.logoutAccountId && event.data.logoutAccountId === localStorage.getItem('moa-lite.account')) { resetRuntime(); window.location.replace('/__moa/login'); }
+  if (event.data.logoutAccountId && event.data.logoutAccountId === localStorage.getItem('moa-lite.account') &&
+      event.data.previous === documentLogin && event.data.generation === loginGeneration()) {
+    void finishLoginSession(undefined, () => afterLogout(event.data.logoutAccountId, false));
+  }
   else if (actor && (event.data.activeAccountId && event.data.activeAccountId !== actor.id)) { resetRuntime(); window.dispatchEvent(new Event('moa:profile-required')); }
-  else if (event.data.accountId === actor?.id) window.dispatchEvent(new Event('moa-lite:changed'));
+  else if (event.data.accountId && event.data.accountId === actor?.id) notifySync(event.data);
 });
 
 window.addEventListener('pagehide', releaseAllInline);
