@@ -1,4 +1,14 @@
 import { mangayomiFilters } from './filters.mjs';
+
+/** A guest may catch a transport error and return an empty collection instead. */
+export function isEmptySourceResult(action: string, result: unknown): boolean {
+  if (action === 'videos') return Array.isArray(result) && result.length === 0;
+  if (!result || typeof result !== 'object') return false;
+  if (action === 'list' && 'list' in result) return Array.isArray(result.list) && result.list.length === 0;
+  if (action === 'detail' && 'chapters' in result) return Array.isArray(result.chapters) && result.chapters.length === 0;
+  return false;
+}
+
 /** Independently implemented compatibility surface; extension code stays inside QuickJS. */
 export const mangayomiBootstrap = String.raw`
 let bridge, preferenceValues, preferenceChanges;

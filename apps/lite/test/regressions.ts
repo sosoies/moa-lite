@@ -19,8 +19,28 @@ const translationFetch: typeof fetch = async (_url, init) => {
 };
 const reviewSource = source.replace("imageUrl:'https://fixture.example.org/poster.png'","imageUrl:'https://fixture.example.org/poster.png',imageHeaders:{'User-Agent':'fixture-required'}") + '\nDefaultExtension.prototype.getVideoList = async function(){return [{url:"https://media.fixture.example.org/play?id=123",quality:"720p",subtitles:[{file:"WEBVTT\\n\\n00:00:00.000 --> 00:00:02.000\\ninline subtitle\\n",label:"inline"}]}]};';
 let listVersion=0,listCalls=0,listCompleted=0; const posterHeaders: any[]=[];
+const detailSource = `
+  const originalDetail = DefaultExtension.prototype.getDetail;
+  DefaultExtension.prototype.getDetail = async function(url) {
+    const detail = await originalDetail.call(this, url);
+    const client = new Client();
+    const response = await client.get('https://fixture.example.org/detail-state');
+    if (response.statusCode === 503) return { ...detail, chapters: [] };
+    if (response.body === 'retry') {
+      try { await client.get('https://fixture.example.org/detail-denied'); } catch {}
+      await client.get('https://fixture.example.org/detail-recovered');
+      return { ...detail, chapters: [] };
+    }
+    return detail;
+  };
+`;
+let detailState: 'ok' | 'failed' | 'retry' = 'ok';
 const reviewTransport = async (input: any, signal: AbortSignal): Promise<any> => {
-  if (input.url.endsWith('/source.js')) { const bytes = Buffer.from(reviewSource); return {statusCode:200,contentType:'text/plain',headers:{},bytes:bytes.toString('base64'),size:bytes.length}; }
+  if (input.url.endsWith('/source.js')) { const bytes = Buffer.from(reviewSource + detailSource); return {statusCode:200,contentType:'text/plain',headers:{},bytes:bytes.toString('base64'),size:bytes.length}; }
+  if (input.url.endsWith('/detail-denied')) throw new Error('source_connection_failed');
+  if (input.url.endsWith('/detail-state') || input.url.endsWith('/detail-recovered')) {
+    return { statusCode: detailState === 'failed' ? 503 : 200, contentType: 'text/plain', headers: {}, bytes: Buffer.from(detailState).toString('base64'), size: detailState.length };
+  }
   if(input.url.endsWith('/poster.png')){posterHeaders.push(input.headers);return {statusCode:input.headers?.['User-Agent']==='fixture-required'?200:403,contentType:'image/png',headers:{},bytes:'',size:0};}
   if(input.url.endsWith('/list')){listCalls++; if(listVersion){const bytes=Buffer.from('<h1>Updated Fixture Series</h1>');await new Promise(resolve=>setTimeout(resolve,200));listCompleted++;return {statusCode:200,contentType:'text/html',headers:{},bytes:bytes.toString('base64'),size:bytes.length};}}
   return fixtureTransport(input, signal);
@@ -98,6 +118,21 @@ try {
   const media = page.items[0], detail = await api(a, '/media/' + media.id); assert.equal(detail.seasons[0].episodes.length, 2);
   await api(a, '/media/' + page.items[1].id);
   const franchise = await api(a, `/media/${media.id}/franchise`); assert(franchise.seasons.some((season: any) => season.season === 2));
+  const otherMedia = page.items[1].id;
+  const snapshot = (expire = false) => a.evaluate(async ({ account, id, expire }) => {
+    const { detailSnapshot } = await import('/testing/api.js' as string);
+    return detailSnapshot(account, id, expire);
+  }, { account: me.id, id: otherMedia, expire });
+  const beforeFailure = await snapshot(true);
+  assert.equal(beforeFailure.episode_count, 2);
+  detailState = 'failed';
+  await assert.rejects(api(a, '/media/' + otherMedia), /source-http-failed|source_http_failed/);
+  assert.deepEqual(await snapshot(), beforeFailure);
+  detailState = 'retry';
+  await api(a, '/media/' + otherMedia);
+  assert.equal((await snapshot()).episode_count, 0);
+  detailState = 'ok';
+  console.log('PASS swallowed detail HTTP failure keeps the episode snapshot and freshness; a successful retry can record zero episodes');
   const episodeId = detail.seasons[0].episodes[0].id;
 
   const playback = await api(a, '/playback', { episodeId });

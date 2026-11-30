@@ -3,7 +3,7 @@ import { decodeHttpBody } from './http-body.ts';
 import { newQuickJSWASMModuleFromVariant, newVariant } from 'quickjs-emscripten-core';
 import releaseVariant from '@jitl/quickjs-wasmfile-release-sync';
 import { cbc } from '@noble/ciphers/aes.js';
-import { mangayomiBootstrap, mangayomiDispatch } from '../../../packages/extensions/src/bootstrap.ts';
+import { isEmptySourceResult, mangayomiBootstrap, mangayomiDispatch } from '../../../packages/extensions/src/bootstrap.ts';
 import { validatePreferenceState } from '../../../packages/extensions/src/preferences.ts';
 
 const encode = value => new TextEncoder().encode(value);
@@ -146,7 +146,7 @@ async function invoke(bundle) {
         if (encode(text).length > 4 * 1024 * 1024) throw new Error('payload_limit');
         const output = JSON.parse(text);
         validatePreferenceState(output.changes);
-        if (lastFailure && (bundle.action === 'list' && Array.isArray(output.result?.list) && !output.result.list.length || bundle.action === 'videos' && Array.isArray(output.result) && !output.result.length)) throw new Error(lastFailure);
+        if (lastFailure && isEmptySourceResult(bundle.action, output.result)) throw new Error(lastFailure);
         finished = true;
         postMessage({ type: 'result', value: output });
         // The owning page terminates this one-shot worker, reclaiming WASM and all handles.

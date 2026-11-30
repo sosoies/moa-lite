@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { runExtension } from './vendor/host.mjs';
 import type { MangayomiEntry } from './types.js';
-import { mangayomiBootstrap, mangayomiDispatch } from './bootstrap.js';
+import { isEmptySourceResult, mangayomiBootstrap, mangayomiDispatch } from './bootstrap.js';
 import { compatibilityHttp, type CompatibilityHttpInput } from './http.js';
 import type { SourceWebViewRequest } from './types.js';
 import { compatibilityHttpPolicy } from './http-options.js';
@@ -185,13 +185,7 @@ export async function invokeMangayomi(input: MangayomiInvocation, transport = co
     throw error;
   })) as { result: unknown; changes: PreferenceValues };
   if (!value || !value.changes || typeof value.changes !== 'object') throw new Error('invalid_source_result');
-  // An extension may swallow a request failure and return an empty catalogue.
-  // Report the safe host error so callers don't cache a failure as “no works”.
-  const result = value.result as { list?: unknown[] } | unknown[] | undefined;
-  if (lastTransportFailure && (
-    input.action === 'list' && result && !Array.isArray(result) && Array.isArray(result.list) && result.list.length === 0 ||
-    input.action === 'videos' && Array.isArray(result) && result.length === 0
-  )) throw new Error(lastTransportFailure);
+  if (lastTransportFailure && isEmptySourceResult(input.action, value.result)) throw new Error(lastTransportFailure);
   validatePreferenceState(value.changes);
   return value;
 }
