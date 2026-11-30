@@ -1,12 +1,14 @@
 # moa-lite 구현 구조
 
-`apps/web`은 기존 MOA UI입니다. 이름·지원하지 않는 메뉴 숨김·안내 문구와 API 어댑터 연결만 변경합니다. CSS·이미지·플레이어 컴포넌트를 유지합니다. `apps/server`의 카탈로그·SQL·작품 묶기·시즌·TMDB·자막 코드를 `apps/lite`가 재사용합니다.
+`apps/web`은 기존 MOA UI입니다. 기존 스타일과 화면을 바탕으로 브라우저용 플레이어, 설정·플러그인 화면과 Lite API 어댑터를 연결합니다. `apps/server`의 카탈로그·SQL·작품 묶기·시즌·TMDB·자막 코드를 `apps/lite`가 재사용합니다.
 
 | 위치 (`apps/lite` 기준) | 역할 |
 | --- | --- |
 | `client/index.ts` | 기존 API 어댑터, 계정별 저장·동기화·취소·번역 배치 |
 | `client/catalog-worker.ts` | sql.js 기반 MOA Store와 기존 도메인 코드·응답 타입 |
 | `client/source-worker.js` | QuickJS/WASM의 MOA Mangayomi bootstrap·dispatch |
+| `client/plugin-runtime.ts`, `client/plugin-storage.ts` | 격리된 웹 플러그인의 승인 권한, 실행 파일 캐시, 프로필 데이터와 오프라인 변경 |
+| `server/plugins.ts`, `server/source-preferences.ts` | 설치 목록과 패키지의 원자적 갱신·복원, 활성 소스와 롤백본 설정의 암호화 |
 | `client/storage.ts` | 계정별 IndexedDB, Web Locks와 IDB 임대 잠금 대체 경로 |
 | `connector/` | PC 연결 확장과 재생 탭 임시 규칙 |
 | `server/app.ts` | 인증·권한·짧은 외부 API 요청을 처리하는 서버리스 라우터 |

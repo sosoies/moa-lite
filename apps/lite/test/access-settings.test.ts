@@ -54,6 +54,7 @@ test('translation credentials migrate from Gemini and remain attached to their e
   const restored = patchTranslation(old,{provider:'openai',baseUrl:custom.baseUrl});
   assert.equal(restored.model,'vendor/custom-model');
   assert.deepEqual(restored.apiKeys,['fixture-secret-for-custom-api']);
+  assert.deepEqual(translationView(restored).keys.map(key=>key.label),['키 1']);
   const storage: Parameters<typeof storeTranslation>[0] = {};
   storeTranslation(storage,restored);
   assert.deepEqual(storage.translation!.apiKeys,[]);

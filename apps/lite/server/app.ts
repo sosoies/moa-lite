@@ -202,7 +202,7 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         if (req.headers['x-moa-access-version'] !== '1' && (actor.permissions.length < 3 || actor.profileGate)) {
           json(res,409,{error:'client-update-required'}); return;
         }
-        json(res, 200, { ...catalogKeyView(secrets.catalogKeys), tmdb: safeTmdb(secrets.tmdb ?? {}), translation: translationView(readTranslation(secrets)) }); return; }
+        json(res, 200, { ...catalogKeyView(secrets.catalogKeys), tmdb: safeTmdb(secrets.tmdb ?? {}), translation: {...translationView(readTranslation(secrets)),keys:[]} }); return; }
       if (path === '/api/lite/tmdb' && req.method === 'POST') {
         const target = new URL(input.url);
         if (target.origin !== 'https://api.themoviedb.org' || !target.pathname.startsWith('/3/') || target.username || target.password || target.hash) throw new Error('invalid-request');
@@ -213,7 +213,10 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         if (!response.ok) await response.body?.cancel();
         json(res, 200, { status: response.status, value: response.ok ? await response.json() : null, ...(retryAfter ? { retryAfter } : {}) }); return;
       }
-      if (path === '/api/translation/config') { json(res, 200, translationView(readTranslation(secrets))); return; }
+      if (path === '/api/translation/config') {
+        const view = translationView(readTranslation(secrets));
+        json(res,200,actor.role==='admin' ? view : {...view,keys:[]}); return;
+      }
       if (path === '/api/admin/translation/config' && req.method === 'PATCH') {
         admin(); const next = patchTranslation(readTranslation(secrets), input);
         storeTranslation(secrets,next);

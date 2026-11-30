@@ -41,7 +41,7 @@ node -e "console.log(require('node:crypto').randomBytes(8).toString('hex').toUpp
 
 | 환경변수 | 필수 | 내용 |
 | --- | --- | --- |
-| `APP_SECRET` | 필수 | 32자 이상의 난수. 로그인 서명과 저장된 TMDB·Gemini 키 암호화에 씁니다. **배포 후 바꾸지 마세요.** |
+| `APP_SECRET` | 필수 | 32자 이상의 난수. 로그인 서명과 저장된 공급자 키와 영상 확장 설정 암호화에 씁니다. **배포 후 바꾸지 마세요.** |
 | `SETUP_CODE` | 필수 | `AB12-CD34-EF56-7890`처럼 영문·숫자 4자리씩 네 묶음. 관리자 계정이 없을 때만 씁니다. 예시 값을 그대로 쓰지 마세요. |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | 필수 | Upstash REST 주소와 토큰. Vercel 저장 공간 연결이 넣어 주는 `KV_REST_API_URL` / `KV_REST_API_TOKEN`도 읽습니다. |
 | `ENABLE_EXPERIMENTAL_COREPACK` | 권장 | `1`. Vercel이 `package.json`의 pnpm 10.12.1을 쓰게 합니다. [안내](https://vercel.com/docs/package-managers) |
@@ -61,7 +61,7 @@ node -e "console.log(require('node:crypto').randomBytes(8).toString('hex').toUpp
 1. 배포된 주소를 엽니다. **관리자 계정 만들기** 화면이 나오지 않으면 주소 뒤에 `/__moa/setup`을 붙입니다.
 2. `SETUP_CODE`와 원하는 아이디·비밀번호를 입력합니다.
 3. 프로필을 만들고 **영상 소스**에서 Mangayomi JS 저장소를 추가·설치합니다. 기본 저장소는 비어 있습니다.
-4. 작품 정보와 자막 번역을 쓰려면 **설정**에서 TMDB·Gemini 키를 넣습니다. 키는 `APP_SECRET`으로 암호화해 Redis에 저장하고 브라우저에는 원문을 내려주지 않습니다. Gemini 호출 비용과 한도는 입력한 키의 계정에 적용됩니다. 번역은 앱이 열려 있는 동안 브라우저가 진행하고, 다시 열면 그 기기의 체크포인트부터 이어갑니다.
+4. 작품 정보와 자막 번역을 쓰려면 **설정**에서 TMDB와 사용할 번역 공급자(Gemini·OpenAI·호환 공급자)의 키를 넣습니다. 키는 `APP_SECRET`으로 암호화해 Redis에 저장하고 브라우저에는 원문을 내려주지 않습니다. 번역 호출 비용과 한도는 입력한 키의 계정에 적용됩니다. 번역은 앱이 열려 있는 동안 브라우저가 진행하고, 다시 열면 그 기기의 체크포인트부터 이어갑니다.
 5. 다른 사람은 **계정과 초대**에서 초대합니다.
 
 ### 앱이 열리지 않을 때

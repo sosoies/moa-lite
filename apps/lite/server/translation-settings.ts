@@ -40,7 +40,7 @@ export function storeTranslation(secrets: SecretConfig, cfg: TranslationSettings
 export function translationView(value?: Partial<TranslationSettings>) {
   const { provider, baseUrl, enabled, batchSize, requestIntervalMs, retryCount, model, apiKeys, tests } = translationSettings(value);
   return { provider, baseUrl, enabled, batchSize, requestIntervalMs, retryCount, model, configured: !!apiKeys.length,
-    keys: apiKeys.map((key, i) => ({ id: keyId(key), label: key.length > 8 ? `키 ${i+1} · …${key.slice(-4)}` : `키 ${i+1}`, test: tests[keyId(key)] })) };
+    keys: apiKeys.map((key, i) => ({ id: keyId(key), label: `키 ${i+1}`, test: tests[keyId(key)] })) };
 }
 export function patchTranslation(value: Partial<TranslationSettings> | undefined, input: Record<string, any>) {
   const cfg = translationSettings(value);
