@@ -43,7 +43,7 @@ for(const destination of ['https://example2.test','https://example12.example','h
       await sources.install('s');calls.length=0;
       const session=await playback.create('p',ep);
       assert.deepEqual(calls,[{action:'videos',url:destination+'/watch?ep=1#part'}]);
-      assert.equal(session.startPosition,450);assert.equal(session.episodeId,ep);
+      assert.equal(session.startPosition,450);assert.equal(session.resumeFromHistory,true);assert.equal(session.episodeId,ep);
       assert.equal((await sources.browse('s','p')).items[0].id,id);
       await sources.detail(id);
       assert.equal(db.get('SELECT COUNT(*) n FROM episodes')!.n,1);

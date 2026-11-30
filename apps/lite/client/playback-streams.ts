@@ -1,4 +1,5 @@
 import { isInlineHls } from '../../server/src/inline-hls.js';
+import { preferredResolutionIndex, type Settings } from '@moa/shared';
 import { ApiFailure } from '../domain.js';
 
 type Video = { url: string; quality?: string };
@@ -60,14 +61,31 @@ export function directVideoUrl(value: string): string | undefined {
   } catch { return; }
 }
 
-export function selectPlaybackStream<T extends Video>(videos: T[], requested?: string) {
+/** Read only explicit pixel dimensions, p-labels or a bare numeric height. */
+function sourceVideoHeight(label: unknown): number | undefined {
+  if (typeof label !== 'string') return;
+  const heights = [
+    ...Array.from(label.matchAll(/(?:^|[^\d])\d{2,5}\s*[x×]\s*(\d{2,5})(?!\d)/gi), match => Number(match[1])),
+    ...Array.from(label.matchAll(/(?:^|[^\d])(\d{3,4})\s*p(?:\d{2,3})?\b/gi), match => Number(match[1])),
+  ];
+  if (/^\s*\d{3,4}\s*$/.test(label)) heights.push(Number(label));
+  const unique = [...new Set(heights.filter(height => height > 0 && height <= 16384))];
+  return unique.length === 1 ? unique[0] : undefined;
+}
+
+export function selectPlaybackStream<T extends Video>(videos: T[], requested?: string, preference?: Settings['preferredQuality']) {
   if (!videos.length) throw new ApiFailure(502, 'source-no-videos');
   const playable = videos.flatMap((video, index) => {
     const url = directVideoUrl(video.url);
-    return url ? [{ item: { ...video, url }, id: String(index), label: video.quality || `서버 ${index + 1}` }] : [];
+    if (!url) return [];
+    const height = sourceVideoHeight(video.quality);
+    const stream = { id: String(index), label: video.quality || `서버 ${index + 1}`, ...(height && { height }) };
+    return [{ item: { ...video, url }, stream }];
   });
   if (!playable.length) throw new ApiFailure(502, 'source-no-playable-video');
-  const selected = requested === undefined ? playable[0] : playable.find(stream => stream.id === requested);
+  const selected = requested === undefined
+    ? playable[preferredResolutionIndex(playable.map(({ stream }) => stream.height), Number(preference)) ?? 0]
+    : playable.find(({ stream }) => stream.id === requested);
   if (!selected) throw new ApiFailure(502, 'playback-stream-unavailable');
-  return { item: selected.item, streamId: selected.id, streams: playable.map(({ id, label }) => ({ id, label })) };
+  return { item: selected.item, streamId: selected.stream.id, streams: playable.map(({ stream }) => stream) };
 }

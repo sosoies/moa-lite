@@ -163,7 +163,11 @@ export function installRemoteNavigation(router: ReturnType<typeof createBrowserR
     if (back && event.repeat) { event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (typing && !back && (key==='ArrowLeft'||key==='ArrowRight'||key==='Enter')) return;
     if (target.matches('select,[role="combobox"]') && (key==='ArrowUp'||key==='ArrowDown'||key==='Enter'||key==='Back')) return;
-    if (target.matches('input[type="range"]') && (key==='ArrowLeft'||key==='ArrowRight')) { event.stopPropagation(); return; }
+    if (target.matches('input[type="range"]') && (key==='ArrowLeft'||key==='ArrowRight')) {
+      // The player observes the native adjustment to cancel next-up without seeking.
+      if (!target.closest('.player')) event.stopPropagation();
+      return;
+    }
     const playerEvent: RemotePlayerEvent = new CustomEvent('moa:remote-key',{detail:{key:back?'Back':key,original:event},cancelable:true});
     window.dispatchEvent(playerEvent);
     if (playerEvent.defaultPrevented) { event.preventDefault(); event.stopImmediatePropagation(); return; }

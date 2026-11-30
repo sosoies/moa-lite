@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import { preferredResolutionIndex } from "@moa/shared";
 import type { ClientCapabilities, PlaybackSession, SubtitleTrack } from "@moa/shared";
 
 export function compatibilityPlayback(): boolean {
@@ -30,17 +31,19 @@ export interface EngineHandle {
   destroy(): void;
   /** HLS quality levels (empty for direct play). */
   levels(): Array<{ index: number; height: number }>;
+  level(): number;
   setLevel(index: number): void;
+  setPreferredHeight(height?: number): void;
 }
 
 export type FatalHandler = (message: string) => void;
 
 /** Attach a playback session to a <video>. hls.js is loaded only when needed. */
-export async function attach(video: HTMLVideoElement, session: PlaybackSession, start: number, onFatal: FatalHandler): Promise<EngineHandle> {
+export async function attach(video: HTMLVideoElement, session: PlaybackSession, start: number, onFatal: FatalHandler, preferredHeight?: number): Promise<EngineHandle> {
   const isHls = session.mime === "application/vnd.apple.mpegurl" || /\.m3u8(\?|$)/.test(session.url);
   const connectionHint = import.meta.env.VITE_MOA_LITE === '1' ? ' PC에서는 연결 확장에 영상 사이트 권한을 허용해 주세요. 모바일에서는 직접 재생을 허용하는 소스가 필요해요.' : '';
   const nativeError = () => onFatal("영상 데이터를 재생하지 못했습니다." + connectionHint);
-  const noop: EngineHandle = { destroy() { video.removeEventListener("error",nativeError); video.removeAttribute("src"); video.load(); }, levels: () => [], setLevel() {} };
+  const noop: EngineHandle = { destroy() { video.removeEventListener("error",nativeError); video.removeAttribute("src"); video.load(); }, levels: () => [], level: () => -1, setLevel() {}, setPreferredHeight() {} };
 
   if (!isHls || (!(await hlsSupported()) && video.canPlayType("application/vnd.apple.mpegurl"))) {
     video.addEventListener("error",nativeError);
@@ -58,6 +61,16 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
     fragLoadPolicy: { default: { maxTimeToFirstByteMs: 20_000, maxLoadTimeMs: 60_000, timeoutRetry: { maxNumRetry: 4, retryDelayMs: 500, maxRetryDelayMs: 4000 }, errorRetry: { maxNumRetry: 6, retryDelayMs: 800, maxRetryDelayMs: 6000 } } }
   });
   let mediaRecoveries = 0;
+  let manifestReady = false, manualChoice = false;
+  const applyPreference = () => {
+    if (!manifestReady || manualChoice) return;
+    const index = preferredResolutionIndex(hls.levels.map(level => level.height), preferredHeight) ?? -1;
+    // Keep hls.js's normal startup/ABR behavior when the preference already matches.
+    if (hls.manualLevel === index) return;
+    hls.startLevel = index;
+    hls.currentLevel = index;
+  };
+  hls.on(HlsClass.Events.MANIFEST_PARSED, () => { manifestReady = true; applyPreference(); });
   hls.on(HlsClass.Events.ERROR, (_event, data) => {
     if (!data.fatal) return;
     if (data.type === HlsClass.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) { mediaRecoveries++; hls.recoverMediaError(); return; }
@@ -69,7 +82,9 @@ export async function attach(video: HTMLVideoElement, session: PlaybackSession, 
   return {
     destroy() { hls.destroy(); },
     levels: () => hls.levels.map((level, index) => ({ index, height: level.height })),
-    setLevel(index) { hls.currentLevel = index; }
+    level: () => hls.manualLevel,
+    setLevel(index) { manualChoice = true; hls.currentLevel = index; },
+    setPreferredHeight(height) { preferredHeight = height; applyPreference(); }
   };
 }
 
@@ -207,7 +222,7 @@ export class SubtitleController {
     if (typeof MutationObserver !== "undefined") { this.videoObserver = new MutationObserver(this.refreshVtt); this.videoObserver.observe(video, { attributes: true, attributeFilter: ["style", "class"] }); }
   }
 
-  async show(track: SubtitleTrack | null) {
+  async show(track: SubtitleTrack | null, onVttError?: () => void) {
     this.clear();
     const token = this.token;
     if (!track) return;
@@ -218,14 +233,19 @@ export class SubtitleController {
       el.srclang = track.lang ?? "";
       el.src = track.url;
       el.default = true;
-      this.video.append(el);
-      el.track.mode = "showing";
       this.trackEl = el;
       el.track.oncuechange = this.renderVtt;
       this.shifted = 0;
       el.addEventListener("load", () => {
-        if (this.trackEl === el) this.applyVttOffset();
+        if (this.trackEl !== el) return;
+        if (el.track.cues?.length) this.applyVttOffset();
+        else onVttError?.();
       }, { once: true });
+      el.addEventListener("error", () => {
+        if (this.trackEl === el) onVttError?.();
+      }, { once: true });
+      this.video.append(el);
+      el.track.mode = "showing";
       return;
     }
     try {
@@ -303,7 +323,7 @@ export class SubtitleController {
       el.addEventListener("error", () => { clearTimeout(timer); resolve(false); }, { once: true });
     });
     if (stale()) { el.remove(); return; }
-    if (!loaded) { el.remove(); throw new Error("subtitle-load"); }
+    if (!loaded || !el.track.cues?.length) { el.remove(); throw new Error("subtitle-load"); }
     const old = this.trackEl;
     el.track.mode = "showing";
     if (old) { old.track.mode = "disabled"; old.remove(); }

@@ -65,10 +65,34 @@ async function harness({ importGate, readyGate, constructorError, destroyError, 
       return fontModule;
     }
   });
-  await module.link(() => { throw new Error('Unexpected static import'); });
+  const shared = new SourceTextModule(stripTypeScriptTypes(await readFile(new URL('../../../packages/shared/src/index.ts', import.meta.url), 'utf8'), { mode: 'transform' }), { context });
+  await module.link(specifier => {
+    assert.equal(specifier, '@moa/shared');
+    return shared;
+  });
   await module.evaluate();
   return { controller: new module.namespace.SubtitleController(video), tracks, renderers, swaps, styleWrites, eventWrites };
 }
+
+test('VTT initial errors and empty files allow a fresh same-track load; stale errors are ignored', async () => {
+  const { controller, tracks } = await harness();
+  let failures = 0;
+  for (const event of ['error', 'load']) {
+    await controller.show(vtt, () => failures++);
+    const el = tracks[0];
+    el.track.cues = [];
+    el.dispatchEvent(new Event(event));
+  }
+  assert.equal(failures, 2);
+  const previous = tracks[0];
+  await controller.show(vtt, () => failures++);
+  previous.dispatchEvent(new Event('error'));
+  tracks[0].track.cues = [cue()];
+  tracks[0].dispatchEvent(new Event('load'));
+  assert.notEqual(tracks[0], previous);
+  assert.equal(tracks[0].track.mode, 'showing');
+  assert.equal(failures, 2);
+});
 
 test('VTT restores native cue placement after controls lift or custom height is reset', async () => {
   const { controller, tracks } = await harness();

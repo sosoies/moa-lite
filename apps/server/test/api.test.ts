@@ -68,7 +68,7 @@ test('API profile isolation, contract shapes, range streaming and SPA routing', 
     assert.equal((await app.inject({ url: '/api/search?q=s%20h%20o%20w', headers })).json().groups[0].items.length, 1);
     assert.equal((await app.inject({ url: '/api/history', headers })).json().items[0].episode.id, 'ep');
     const session = (await app.inject({ method: 'POST', url: '/api/playback', headers, payload: { episodeId: 'ep', capabilities: { h264: true, hevc: false, av1: false } } })).json();
-    assert.equal(session.mode, 'direct'); assert.equal(session.startPosition, 680); assert.equal(session.next.episodeId, 'next');
+    assert.equal(session.mode, 'direct'); assert.equal(session.startPosition, 680); assert.equal(session.resumeFromHistory, true); assert.equal(session.next.episodeId, 'next');
     assert.equal(session.mediaId, 'media'); assert.equal(session.mediaTitle, 'Show'); assert.equal(session.mediaType, 'anime');
     assert.equal(session.episodeLabel, 'S2:E3'); assert.equal(session.episodeTitle, '3화');
     // Media element requests cannot supply X-Moa-Profile; the session URL grants access.
@@ -81,7 +81,7 @@ test('API profile isolation, contract shapes, range streaming and SPA routing', 
     assert.equal((await app.inject(session.url)).statusCode, 404);
     assert.equal(playback.sessions.size, 0);
     const hls = (await app.inject({ method: 'POST', url: '/api/playback', headers, payload: { episodeId: 'ep', startPosition: 200, capabilities: { h264: true, hevc: false, av1: false, vp9: false, audioCodecs: ['aac'], maxHeight: 720 } } })).json();
-    assert.equal(hls.mode, 'transcode');
+    assert.equal(hls.mode, 'transcode'); assert.equal(hls.resumeFromHistory, false);
     const manifest = (await app.inject(hls.url)).body;
     assert.equal((manifest.match(/#EXT-X-MAP:/g) || []).length, 1);
     assert.match(manifest, /#EXT-X-MAP:URI="init\.mp4"/);

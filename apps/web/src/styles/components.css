@@ -451,7 +451,7 @@ input[type=checkbox]:disabled { opacity: .45; cursor: default; }
 /* ---------- Sheet (modal on desktop, bottom sheet on phone) ---------- */
 .sheet-backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 20px; background: rgba(0, 0, 0, .66); backdrop-filter: blur(4px); animation: fade .2s; }
 @keyframes fade { from { opacity: 0; } }
-.sheet { width: min(560px, 100%); max-height: min(720px, 90dvh); display: flex; flex-direction: column; border: 1px solid var(--hairline-strong); border-radius: var(--radius-l); background: var(--bg-raised); box-shadow: 0 30px 80px rgba(0, 0, 0, .6); animation: pop .22s var(--ease); }
+.sheet { width: min(560px, 100%); max-height: min(720px, 90dvh); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; border: 1px solid var(--hairline-strong); border-radius: var(--radius-l); background: var(--bg-raised); box-shadow: 0 30px 80px rgba(0, 0, 0, .6); animation: pop .22s var(--ease); }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 16px 8px 22px; }
 .sheet-head h2 { font-size: 1.2rem; }
 .sheet-foot { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 14px 22px 20px; border-top: 1px solid var(--hairline); }

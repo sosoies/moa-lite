@@ -283,6 +283,7 @@ body.watch-pip { margin: 0; overflow: hidden; background: #000; }
 .panel-form .panel-link { margin: -4px -12px; width: auto; }
 .pf-row { display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; gap: 12px; }
 .pf-block { display: grid; gap: 10px; }
+.pf-block:has(> .seg-fill) { min-width: 0; container-type: inline-size; }
 .pf-label { color: var(--text-3); font-size: .84rem; font-weight: 650; }
 .pf-value { color: var(--text-2); font-size: .94rem; }
 .pf-list { margin: 0 -12px; }
@@ -293,6 +294,13 @@ body.watch-pip { margin: 0; overflow: hidden; background: #000; }
 .seg button { flex: 1; min-width: 0; height: 34px; padding: 0 8px; border-radius: 8px; color: var(--text-2); font-size: .88rem; font-weight: 600; white-space: nowrap; transition: background-color .12s, color .12s; }
 .seg button:hover { color: #fff; }
 .seg button.is-active { background: #fff; color: #0b0b0d; }
+/* Six or fewer choices fit the panel. Larger variant lists scroll within their own row. */
+.seg-fill { overflow-x: auto; }
+.seg-fill:not(:has(> :nth-child(7))) button {
+  padding-inline: 2px;
+  font-size: min(.88rem, calc(((100cqi - 6px) / var(--choice-count) - 6px) / 3));
+}
+.seg-fill:has(> :nth-child(7)) button { flex: 1 0 auto; }
 .pf-range { display: flex; align-items: center; gap: 12px; }
 .pf-range input { flex: 1; min-width: 0; height: 4px; -webkit-appearance: none; appearance: none; border-radius: 2px; background: linear-gradient(90deg, #fff var(--fill), rgba(255, 255, 255, .22) var(--fill)); }
 .pf-range input::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .5); }

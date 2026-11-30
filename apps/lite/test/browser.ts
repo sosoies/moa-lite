@@ -141,9 +141,13 @@ try {
   console.log('PASS second device restores shared sources, profile, watchlist/history; deletion propagates');
   await one.setOffline(true);
   await a.evaluate(() => { (globalThis as any).testNow = Date.now; Date.now = () => (globalThis as any).testNow() + 61000; });
-  await api(a, '/settings', { autoplayDelay: 8 }, 'PATCH');
+  await api(a, '/settings', { autoplayDelay: 8, nextEpisodeLeadSeconds: 90 }, 'PATCH');
   await a.evaluate(() => { Date.now = (globalThis as any).testNow; delete (globalThis as any).testNow; });
   await one.setOffline(false); await sync(a); await sync(b); assert.equal((await api(b, '/settings')).autoplayDelay, 8);
+  assert.equal((await api(b, '/settings')).nextEpisodeLeadSeconds, 90);
+  for (const invalid of [-1, 601, 0.5, '60']) {
+    await assert.rejects(api(b, '/settings', { nextEpisodeLeadSeconds: invalid }, 'PATCH'), /invalid-next-episode-lead/);
+  }
   console.log('PASS offline changes persist and retry');
   const inviteResponse = await one.request.post(origin + '/__moa/api/invites', { headers: { Origin: origin, 'X-Moa-Request': '1' }, data: { label: '검증', maxUses: 1, expiresInDays: null } });
   assert.equal(inviteResponse.status(), 201); const invite = await inviteResponse.json();
@@ -189,8 +193,52 @@ try {
     return new Promise<any>((resolve, reject) => { const worker = new Worker('/runtime/source-worker.js', { type: 'module' }); const timer = setTimeout(() => { worker.terminate(); reject(new Error('worker-test-timeout')); }, 5000); worker.onerror = event => { clearTimeout(timer); worker.terminate(); resolve({type:'failure',code:'execution_failed',message:event.message}); }; worker.onmessage = ({ data }) => { if (['result', 'failure'].includes(data.type)) { clearTimeout(timer); worker.terminate(); resolve(data); } }; worker.postMessage({ type: 'invoke', bundle: { source, entry, codeDigest: digest, action: 'list', preferences: {}, timeoutMs } }); });
   }, { source: code, entry, timeoutMs });
   const loop = await invoke('class DefaultExtension extends MProvider { async getPopular(){while(true){}} }'); assert.equal(loop.code, 'execution_timeout');
-  const memory = await invoke('class DefaultExtension extends MProvider { async getPopular(){const values=[];while(true)values.push(new Array(100000).fill("memory"));} }', 1000); assert.equal(memory.type, 'failure');
+  const allocate = (bytes: number) => invoke(`class DefaultExtension extends MProvider {
+    async getPopular(){const buffer = new ArrayBuffer(${bytes}); return { list: [], hasNextPage: buffer.byteLength === ${bytes} };}
+  }`, 3000);
+  const memory = await allocate(65 * 1024 * 1024);
+  assert.deepEqual(memory, { type: 'failure', code: 'execution_failed' });
+  const healthy = await allocate(1024);
+  assert.equal(healthy.type, 'result');
+  assert.equal(healthy.value.result.hasNextPage, true);
   console.log('PASS actual Worker CPU timeout and 64 MiB memory limit');
+  // Hold the native video before its metadata, when changing currentTime alone cannot clear #t=.
+  let releaseMedia!: () => void;
+  const mediaGate = new Promise<void>(resolve => { releaseMedia = resolve; });
+  const fixtureVideo = await readFile(resolve(root, 'apps/lite/test/assets/video.mp4'));
+  await a.route('**/video.mp4', async route => {
+    await mediaGate;
+    // A navigation or session replacement can retire a request before this gate opens.
+    await route.fulfill({ contentType: 'video/mp4', headers: { 'Access-Control-Allow-Origin': origin }, body: fixtureVideo }).catch(() => {});
+  });
+  const restart = a.getByRole('button', { name: '처음부터', exact: true });
+  try {
+    await a.goto(origin + '/watch/' + episodeId + '?t=61', { waitUntil: 'domcontentloaded' });
+    await restart.waitFor();
+    await a.waitForFunction(() => document.querySelector('video')?.src.endsWith('#t=61'));
+    await a.waitForTimeout(2500);
+    await a.evaluate(() => { const video = document.querySelector('video')!; video.pause(); video.dispatchEvent(new Event('waiting')); });
+    await restart.waitFor({ state: 'hidden', timeout: 4100 });
+    await a.reload({ waitUntil: 'domcontentloaded' });
+    await restart.waitFor();
+    await a.waitForFunction(() => document.querySelector('video')?.src.endsWith('#t=61'));
+    await restart.click();
+    await a.waitForFunction(() => document.querySelector('video')?.src.endsWith('/video.mp4'));
+  } finally {
+    releaseMedia();
+    await a.unroute('**/video.mp4');
+  }
+  await a.waitForFunction(() => { const video = document.querySelector('video'); return video && video.readyState >= 2 && video.currentTime < 5; });
+  console.log('PASS explicit resume hint expires while waiting and restart before metadata opens a session at zero');
+  await api(a, '/settings', { preferredQuality: '1080' }, 'PATCH');
+  const preferred = await api(a, '/playback', { episodeId });
+  assert.equal(preferred.streamId, '1');
+  assert.deepEqual(preferred.streams.map((stream: {height: number}) => stream.height), [720, 1080]);
+  let failedMasterRequests = 0;
+  await a.route('**/master.m3u8', route => {
+    failedMasterRequests++;
+    return route.fulfill({ contentType: 'application/vnd.apple.mpegurl', headers: { 'Access-Control-Allow-Origin': origin }, body: 'invalid manifest' });
+  });
   await a.goto(origin + '/watch/' + episodeId + '?t=0');
   await a.locator('video').waitFor();
   await a.waitForFunction(() => { const v = document.querySelector('video'); return v && v.readyState >= 2; });
@@ -199,7 +247,39 @@ try {
   await a.evaluate(() => { document.querySelector('video')!.currentTime = 4; });
   await a.waitForFunction(() => document.querySelector('video')!.currentTime >= 4);
   assert(mediaRequests.includes('/video.mp4'));
+  assert.equal(failedMasterRequests, 1, 'failed preferred stream falls back to the earlier MP4');
+  await a.unroute('**/master.m3u8');
+  await api(a, '/settings', { preferredQuality: '720' }, 'PATCH');
+  console.log('PASS preferred stream wraps to an earlier playable source');
   console.log('PASS original MOA player directly plays MP4, seeks and loads Korean VTT');
+  await a.waitForFunction(() => document.querySelector<HTMLTrackElement>('video track')?.readyState === HTMLTrackElement.LOADED);
+  await a.getByRole('button', { name: '자막 및 음성', exact: true }).click({ force: true });
+  await a.getByRole('button', { name: '끄기', exact: true }).click();
+  await a.locator('video track').waitFor({ state: 'detached' });
+  await a.evaluate(() => {
+    const video = document.querySelector('video')!;
+    video.pause();
+    // Replace only the first request. Chromium parses the empty WebVTT and emits its own load event.
+    const observer = new MutationObserver(() => {
+      const track = video.querySelector('track');
+      if (!track) return;
+      observer.disconnect();
+      (window as any).__failedSubtitle = { track, url: track.src, video, position: video.currentTime };
+      track.src = 'data:text/vtt,WEBVTT%0A%0A';
+    });
+    observer.observe(video, { childList: true });
+  });
+  await a.getByRole('button', { name: '한국어', exact: true }).click();
+  await a.locator('.player-notice').getByRole('button', { name: '변경' }).click();
+  await a.getByRole('button', { name: '한국어', exact: true }).click();
+  await a.waitForFunction(() => {
+    const track = document.querySelector<HTMLTrackElement>('video track');
+    const failed = (window as any).__failedSubtitle;
+    return track && track !== failed.track && track.src === failed.url && !!track.track.cues?.length
+      && document.querySelector('video') === failed.video && failed.video.currentTime === failed.position;
+  });
+  await a.getByRole('button', { name: '자막 및 음성', exact: true }).click({ force: true });
+  console.log('PASS same WebVTT selection recovers from an empty first load without replacing or seeking the video');
   await a.evaluate(() => { const video = document.querySelector('video')!; video.pause(); video.currentTime = 1; });
   await a.getByRole('button', { name: '자막 및 음성', exact: true }).click({ force: true });
   await a.getByRole('button', { name: /한국어 ASS/ }).click();
@@ -253,12 +333,19 @@ try {
   await a.screenshot({ path: resolve(artifacts, 'player.png') });
   await a.evaluate(() => document.querySelector('video')!.pause());
   await a.getByRole('button', { name: '재생 설정', exact: true }).click({ force: true });
-  await a.getByRole('button', { name: '1080p HLS', exact: true }).click();
+  const qualityOptions = a.getByRole('group', { name: '화질', exact: true });
+  assert.equal(await qualityOptions.getByRole('button', { name: '720p', exact: true }).getAttribute('aria-pressed'), 'true');
+  await qualityOptions.getByRole('button', { name: '1080p', exact: true }).click();
   await a.waitForFunction(() => { const video = document.querySelector('video'); return video && video.currentSrc.startsWith('blob:') && video.readyState >= 2; });
   await a.evaluate(async () => { const video = document.querySelector('video')!; video.muted = true; video.currentTime = 1; await video.play(); });
   await a.waitForFunction(() => document.querySelector('video')!.currentTime > 1.2);
   await a.getByRole('button', { name: '재생 설정', exact: true }).click({ force: true });
-  await a.getByRole('button', { name: '144p', exact: true }).click();
+  assert.equal(await qualityOptions.getByRole('button', { name: '144p', exact: true }).getAttribute('aria-pressed'), 'true');
+  await a.getByText('화질 · 지금 144p', { exact: true }).waitFor();
+  await qualityOptions.getByRole('button', { name: '72p', exact: true }).click();
+  await a.getByText('화질 · 지금 72p', { exact: true }).waitFor();
+  await qualityOptions.getByRole('button', { name: '자동', exact: true }).click();
+  assert.equal(await qualityOptions.getByRole('button', { name: '자동', exact: true }).getAttribute('aria-pressed'), 'true');
   await a.evaluate(() => { document.querySelector('video')!.currentTime = 5; });
   await a.waitForFunction(() => document.querySelector('video')!.currentTime > 5);
   assert(mediaRequests.includes('/master.m3u8')); assert(mediaRequests.some(path => /high-\d+\.ts/.test(path)));

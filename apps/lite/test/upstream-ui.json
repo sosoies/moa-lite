@@ -2,8 +2,11 @@
   "ref": "f31084a21bb16cbbf165a31e43d1a2f397105994",
   "normalization": "Omit optional Noto Sans CJK JP font family; no extra font asset in Lite.",
   "styles": {
-    "apps/web/src/styles/components.css": "4ddb373eb0fc90cc51b5a34775193bb7f66041927231e3e5ddaf19c7f0f0f755",
+    "apps/web/src/styles/components.css": "cd4b14f1b85c0af6b383d655fb582c6b7bab5a0d5372f1ecd66d7f1cb1502d37",
     "apps/web/src/styles/pages.css": "da21fe1b95f3914367c062d1d686ed02693b47861bfa7de37a44ae11c493297c",
-    "apps/web/src/styles/player.css": "395a3017ca33119bebb056f24dee506632aac761165a55f5b3fe572122f176ad"
+    "apps/web/src/styles/player.css": "f51875c418b1fe7d1e6925461dc70df059bde23226127bdd8c9c978077162427"
+  },
+  "adaptations": {
+    "f8c71b96d1bc691752fc1c408801b34dc9256289": "components.css allows short-screen sheets to scroll. player.css adapts compact speed labels and horizontally scrollable long quality lists to the Lite flex controls."
   }
 }

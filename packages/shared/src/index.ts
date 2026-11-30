@@ -274,6 +274,16 @@ export interface OnlineSubtitleSearch {
 
 export interface AudioTrack { id: string; label: string; lang?: string; default?: boolean }
 
+/** Highest known height within a target, otherwise the lowest available. Source order breaks ties. */
+export function preferredResolutionIndex(heights: readonly (number | undefined)[], target?: number): number | undefined {
+  if (!Number.isFinite(target) || target! <= 0) return;
+  const known = heights.map((height, index) => ({ height, index }))
+    .filter((item): item is { height: number; index: number } => Number.isFinite(item.height) && item.height! > 0)
+    .sort((a, b) => b.height - a.height || a.index - b.index);
+  return known.find(item => item.height <= target!)?.index
+    ?? known.find(item => item.height === known.at(-1)?.height)?.index;
+}
+
 export interface PlaybackSession {
   /** moa-lite fetches media directly; a connector may apply temporary tab rules. */
   transport?: 'direct' | 'connector';
@@ -298,9 +308,11 @@ export interface PlaybackSession {
   mime: "video/mp4" | "video/webm" | "application/vnd.apple.mpegurl";
   duration: number;
   live?: boolean;
-  streams?: Array<{ id: string; label: string }>;
+  streams?: Array<{ id: string; label: string; height?: number }>;
   streamId?: string;
   startPosition: number;
+  /** Initial offset came from this profile's saved progress. */
+  resumeFromHistory?: boolean;
   subtitles: SubtitleTrack[];
   audioTracks: AudioTrack[];
   /** Episode to offer in the "다음 화" card; null for the last one / movies. */
@@ -354,6 +366,8 @@ export interface Settings {
   autoplayNext: boolean;
   /** Seconds before the next episode starts automatically. */
   autoplayDelay: number;
+  /** Seconds before EOF to offer an unmarked episode, default 0. */
+  nextEpisodeLeadSeconds?: number;
   defaultSubtitleLang: string;
   subtitleSize: "small" | "medium" | "large" | "xlarge";
   subtitleScale?: number | null;

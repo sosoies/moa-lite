@@ -14,6 +14,7 @@
     "dev": "corepack pnpm --filter @moa/lite dev",
     "test:lite": "corepack pnpm --filter @moa/lite test",
     "test:browser": "corepack pnpm --filter @moa/lite test:browser",
+    "test:next-up": "node apps/web/scripts/verify-next-up.mjs",
     "verify:vercel": "corepack pnpm --filter @moa/lite verify:vercel"
   }
 }

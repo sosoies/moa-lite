@@ -199,7 +199,7 @@ async function playback(pid: string, body: any): Promise<PlaybackSession> {
     if (error?.message === 'source_browser_unavailable' || error?.statusCode < 500) throw error;
     throw new ApiFailure(502, 'source-video-extraction-failed');
   });
-  const { item, streamId, streams } = selectPlaybackStream(videos, body.streamId);
+  const { item, streamId, streams } = selectPlaybackStream(videos, body.streamId, db.settings(pid).preferredQuality);
   const detail = catalog.detail(ep.media_id, pid), list = detail.seasons.flatMap(s => s.episodes), next = list[list.findIndex(e => e.id === ep.id) + 1];
   const live = !!sources.row(sources.remoteEpisode(ep.id)!.source_id).live;
   const subtitles: any[] = [];
@@ -220,7 +220,9 @@ async function playback(pid: string, body: any): Promise<PlaybackSession> {
   }
   for (const row of db.all('SELECT * FROM online_subtitles WHERE episode_id=?', ep.id)) subtitles.push(track(row.content, row.format, { id: row.id, label: row.creator_name + ' · 한국어', lang: 'ko', source: 'online', provenance: { creatorName: row.creator_name, sourceUrl: row.source_url } }));
   for (const row of db.all('SELECT payload FROM lite_jobs WHERE episode=? AND profile=?', ep.id, pid)) { const view = jobView(JSON.parse(row.payload)); if (view.track) subtitles.push(view.track); }
-  const session: PlaybackSession = { sessionId: randomUUID(), episodeId: ep.id, mediaId: detail.id, mediaTitle: detail.title, mediaType: playbackMediaType(db, detail.id, detail.type), episodeTitle: ep.title, episodeLabel: `S${ep.season}:E${ep.number}`, mode: 'direct', ...(item.url.startsWith('data:') && item.originalUrl ? { originalUrl: item.originalUrl } : {}), url: item.url, mime: remoteMediaType(item.url), headers: item.headers ?? {}, transport: 'direct', live, duration: ep.duration || 0, streams, streamId, startPosition: live ? 0 : body.startPosition ?? (list.find(e => e.id === ep.id)?.progress?.completed ? 0 : list.find(e => e.id === ep.id)?.progress?.position ?? 0), subtitles, audioTracks: [], next: !live && next ? { episodeId: next.id, title: detail.title, label: next.title, thumb: next.thumb } : null };
+  const progress = list.find(episode => episode.id === ep.id)?.progress;
+  const savedPosition = !progress?.completed ? progress?.position ?? 0 : 0;
+  const session: PlaybackSession = { sessionId: randomUUID(), episodeId: ep.id, mediaId: detail.id, mediaTitle: detail.title, mediaType: playbackMediaType(db, detail.id, detail.type), episodeTitle: ep.title, episodeLabel: `S${ep.season}:E${ep.number}`, mode: 'direct', ...(item.url.startsWith('data:') && item.originalUrl ? { originalUrl: item.originalUrl } : {}), url: item.url, mime: remoteMediaType(item.url), headers: item.headers ?? {}, transport: 'direct', live, duration: ep.duration || 0, streams, streamId, startPosition: live ? 0 : body.startPosition ?? savedPosition, resumeFromHistory: !live && body.startPosition == null && savedPosition > 0, subtitles, audioTracks: [], next: !live && next ? { episodeId: next.id, title: detail.title, label: next.title, thumb: next.thumb } : null };
   sessions.set(session.sessionId, session); return session;
 }
 async function dispatch(path: string, method: string, body: any, pid: string | null): Promise<any> {
@@ -262,6 +264,10 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
     if (method === 'PATCH') return sources.configure(id, body);
   }
   if (p === '/admin/default-navigation') { admin(); const nav = body.fromProfile ? db.settings(prof).navigation ?? null : body.navigation; db.saveDefaultNavigation(nav); return { navigation: nav }; }
+  if (p === '/settings' && method === 'PATCH' && Object.hasOwn(body, 'nextEpisodeLeadSeconds')) {
+    const lead = body.nextEpisodeLeadSeconds;
+    if (!Number.isInteger(lead) || lead < 0 || lead > 600) throw new ApiFailure(400, 'invalid-next-episode-lead');
+  }
   if (p === '/settings') { if (method === 'PATCH') db.run('INSERT OR REPLACE INTO settings VALUES(?,?)', prof, JSON.stringify({ ...db.settings(prof), ...body, hardwareTranscoding: false })); return { ...db.settings(prof), hardwareTranscoding: false }; }
   if (p === '/home') {
     // Older devices synced only watched episodes. Repair at most three recent

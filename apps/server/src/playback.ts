@@ -95,7 +95,7 @@ export class Playback {
     const markers = await this.enrichment?.markers(episodeId);
     const response: PlaybackSession = { sessionId, episodeId, mediaId: episode.media_id, mediaTitle: this.db.displayTitle(episode.media_id, episode.media_title, episode.season), mediaType: playbackMediaType(this.db, episode.media_id, episode.type),
       ...(episode.type !== 'movie' ? { episodeTitle: episode.title, episodeLabel: `S${episode.season}:E${episode.number}` } : {}),
-      mode, url: mode === 'direct' ? `${base}/original` : `${base}/index.m3u8`, mime: mode === 'direct' ? path.extname(file).toLowerCase() === '.webm' ? 'video/webm' : 'video/mp4' : 'application/vnd.apple.mpegurl', duration: probe.duration, startPosition: position, subtitles, audioTracks,
+      mode, url: mode === 'direct' ? `${base}/original` : `${base}/index.m3u8`, mime: mode === 'direct' ? path.extname(file).toLowerCase() === '.webm' ? 'video/webm' : 'video/mp4' : 'application/vnd.apple.mpegurl', duration: probe.duration, startPosition: position, resumeFromHistory: startPosition == null && position > 0, subtitles, audioTracks,
       next: next ? { episodeId: next.id, title: next.title, label: `S${next.season}:E${next.number}`, thumb: next.thumb } : null,
       ...(fontSources.size ? { fonts: [...fontSources.keys()].map(id => `${base}/fonts/${id}`) } : {}),
       ...(markers ? { markers } : {}),

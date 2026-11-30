@@ -22,6 +22,27 @@ test('default chooses first playable stream and keeps original IDs and metadata'
   assert.equal(selectPlaybackStream(videos).streamId, '2');
 });
 
+test('profile target selects only playable explicit heights, with stable ties and manual overrides', () => {
+  const videos = [
+    { url: separate, quality: '720p' },
+    { url, quality: 'HD-1' },
+    { url, quality: '3840×2160 / 4K' },
+    { url, quality: '1080p60' },
+    { url, quality: '1280 x 720' },
+    { url, quality: '720' },
+    { url, quality: '360p / 480p' },
+  ];
+  const preferred = selectPlaybackStream(videos, undefined, '720');
+  assert.deepEqual(preferred.streams.map(stream => stream.height), [undefined, 2160, 1080, 720, 720, undefined]);
+  assert.equal(preferred.streamId, '4');
+  assert.equal(selectPlaybackStream(videos, undefined, '1080').streamId, '3');
+  assert.equal(selectPlaybackStream(videos, undefined, '480').streamId, '4', 'lowest known when none fits');
+  assert.equal(selectPlaybackStream(videos, undefined, 'auto').streamId, '1');
+  assert.equal(selectPlaybackStream(videos, '2', '480').streamId, '2');
+  assert.throws(() => selectPlaybackStream(videos, '0', '720'), code('playback-stream-unavailable'));
+  assert.equal(selectPlaybackStream([{ url, quality: 'HD-1' }, { url, quality: 'SD-2' }], undefined, '480').streamId, '0');
+});
+
 test('unwraps a single whole EDL stream, including UTF-8 length quoting', () => {
   for (const edl of [`edl://${url}`, `edl://${quote(url)},0;`, `edl://file=${quote(url)},start=0\n`]) {
     assert.equal(directVideoUrl(edl), url);

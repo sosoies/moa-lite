@@ -15,7 +15,7 @@ import { translationModeOf, useTranslationConfig, type TranslationMode } from ".
 import { keys, useFolders, useMe, useScanStatus, useSettings, useSaveSettings } from "../api/queries";
 import { AccountSection } from "./AccountsPage";
 import { Button, Select, EmptyState, IconButton, Skeleton, Spinner } from "../components/ui";
-import { api, hasLoginGate } from "../lib/api";
+import { api, hasLoginGate, currentProfileId } from "../lib/api";
 import { TYPE_LABEL, cx } from "../lib/format";
 
 function FolderPicker({ onPick, onClose }: { onPick: (path: string, type: MediaType, label: string) => void; onClose: () => void }) {
@@ -150,6 +150,32 @@ function TranslationModeRow({ mode, available, korean, onChange }: { mode: Trans
   );
 }
 
+function NextEpisodeLeadSetting({ seconds, save }: { seconds: number; save: (value: number) => Promise<void> }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(false);
+  const value = draft ?? String(seconds);
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saving || draft === null || !event.currentTarget.checkValidity()) return;
+    setSaving(true);
+    setError(false);
+    try { await save(Number(value)); setDraft(null); }
+    catch { setError(true); }
+    finally { setSaving(false); }
+  };
+  return <div className="setting"><div>
+    <b>엔딩 정보가 없을 때 다음 화 안내</b>
+    <small id="next-lead-hint">영상이 끝나기 0~600초 전에 안내합니다. 0초면 끝까지 재생합니다.</small>
+    <form onSubmit={submit} className="source-actions">
+      <input type="number" min={0} max={600} step={1} required aria-label="다음 화 안내 시점 (초)" aria-describedby="next-lead-hint"
+        value={value} disabled={saving} onChange={event => { setDraft(event.target.value); setError(false); }} />
+      <span>초 전</span><button type="submit" className="text-btn" disabled={saving || draft === null}>{error ? "다시 시도" : "저장"}</button>
+    </form>
+    {error && <small role="alert">안내 시점을 저장하지 못했어요.</small>}
+  </div></div>;
+}
+
 export function SettingsPage() {
   const [remote, setRemote] = useState(remotePreference);
   const device = useDevicePrefs();
@@ -220,6 +246,7 @@ export function SettingsPage() {
         <div className="settings-card">
           {row("다음 화 자동 재생", "에피소드가 끝나면 다음 화를 이어서 재생합니다.", <Toggle label="다음 화 자동 재생" checked={s.autoplayNext} onChange={value => void save({ autoplayNext: value })} />)}
           {s.autoplayNext && row("자동 재생 대기 시간", "다음 화 카드가 나온 뒤 재생까지 기다리는 시간", select("autoplayDelay", [[3, "3초"], [5, "5초"], [10, "10초"], [15, "15초"]]))}
+          <NextEpisodeLeadSetting key={currentProfileId()} seconds={s.nextEpisodeLeadSeconds ?? 0} save={value => saveSettings({ nextEpisodeLeadSeconds: value })} />
           {row("시청 기록 작품별로 보기", "시청 기록에서 작품마다 가장 최근 회차만 보여줘요. 끄면 회차별로 모두 보여줘요.", <Toggle label="시청 기록 작품별로 보기" checked={s.groupHistory} onChange={value => void save({ groupHistory: value }).then(() => client.invalidateQueries({ queryKey: keys.history }))} />)}
           {row("기본 화질", "네트워크가 느리면 낮은 화질이 끊김이 적어요.", select("preferredQuality", [["auto", "자동"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]]))}
         </div>
