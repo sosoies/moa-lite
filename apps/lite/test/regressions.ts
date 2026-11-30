@@ -88,6 +88,9 @@ async function select(page: Page, id: string) { await page.evaluate(id => localS
 async function login(page: Page, name: string) {
   await page.goto(origin + '/__moa/login'); await page.locator('[name=username]').fill(name); await page.locator('[name=password]').fill('test-password-123');
   await Promise.all([page.waitForURL(url => !url.pathname.startsWith('/__moa/')), page.locator('button.submit').click()]);
+  // As in the profile picker, initialize the account and restore the catalogue
+  // before selecting a profile on a new browser or after signing back in.
+  await api(page, '/profiles');
 }
 try {
   const one = await browser.newContext(), a = await pageFor(one);
