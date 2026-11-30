@@ -1,3 +1,4 @@
+import {deletedAccountChanges} from './account-data.js';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -116,7 +117,15 @@ export async function handleAuth(store: DocumentStore, req: IncomingMessage, res
       const handler = (upstreamAuth as any)({ credentials: { users: [], csrfSecret: options.secret }, database: db, origin: options.origin, allowedOrigins: options.allowedOrigins, secure: options.origin.startsWith('https:'), serverless: true });
       await handler.handle(replay, capture);
       const encoded = Buffer.from(db.export()).toString('base64');
-      if (encoded === saved.value || await store.compareSet('auth', saved.revision, encoded)) {
+      const account = req.method === 'DELETE' && capture.statusCode === 204
+        ? /^\/__moa\/api\/accounts\/([\w-]+)$/.exec(new URL(req.url!, options.origin).pathname)?.[1] : undefined;
+      const committed = account
+        ? await store.transact!([
+            {key: 'auth', revision: saved.revision, write: {value: encoded}},
+            ...await deletedAccountChanges(store, account)
+          ])
+        : encoded === saved.value || await store.compareSet('auth',saved.revision,encoded);
+      if (committed) {
         res.writeHead(capture.statusCode, capture.headers); res.end(capture.body); return;
       }
     } finally { db.close(); }

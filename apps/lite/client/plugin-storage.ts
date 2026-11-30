@@ -79,7 +79,9 @@ export async function profilePluginData(
         profile,
         revision: plugin.revision,
         generation: plugin.generation,
-        value
+        value,
+        // Three-way merging preserves changes from other devices since this profile's last read.
+        ...(value !== undefined && local ? { base: local.value } : {})
       });
     } catch (error) {
       if (!(error instanceof TypeError)) throw error;

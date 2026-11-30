@@ -105,7 +105,11 @@ test('a member permission change is enforced by another instance before a paid r
   assert.equal((await request(0,cfgPath,'PATCH',{provider:'openai'})).status,200);
   const cfg = await (await request(0,cfgPath,'PATCH',{expectedEndpoint:endpoint,addKeys:['mock-key-one','mock-key-two'],requestIntervalMs:0})).json();
   assert.equal(keys.length,0);
-  const explicit = await request(0,'/api/admin/translation/keys/'+cfg.keys[1].id+'/test','POST',{});
+  const selected = '/api/admin/translation/keys/'+cfg.keys[1].id+'/test';
+  assert.equal((await request(0,selected,'POST',{expectedEndpoint:'previous-form',model:cfg.model})).status,409);
+  assert.equal((await request(0,selected,'POST',{expectedEndpoint:endpoint,model:'previous-model'})).status,409);
+  assert.equal(keys.length,0);
+  const explicit = await request(0,selected,'POST',{expectedEndpoint:endpoint,model:cfg.model});
   assert.equal((await explicit.json()).keys[1].test.ok,true);
   assert.deepEqual(keys,['Bearer mock-key-two']);
   route=1;
@@ -116,6 +120,9 @@ test('a member permission change is enforced by another instance before a paid r
   assert.equal((await request(1,'/api/lite/access','POST',{permission:'video.watch'})).status,403);
   assert.equal((await request(1,'/api/lite/translate','POST',payload)).status,403);
   assert.equal((await request(1,'/api/lite/access','POST',{permission:'subtitles.add'})).status,200);
-  assert.equal((await request(1,'/api/lite/config')).status,409,'old client must update when restrictions are enabled');
+  assert.equal((await request(1,'/api/lite/config')).status,403,'old clients stop using a cached configuration when a permission is revoked');
   assert.equal(keys.length,2);
+  route=1; assert.equal((await request(0,'/api/translation/config')).status,200);
+  route=0; assert.equal((await request(0,'/__moa/api/logout','POST',{})).status,204);
+  route=1; assert.equal((await request(0,cfgPath,'PATCH',{enabled:false})).status,401);
 });

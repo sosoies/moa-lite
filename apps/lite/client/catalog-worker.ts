@@ -4,7 +4,7 @@ import { catalogProviders } from './catalog-providers.js';
 import { subtitleMemory } from './subtitle-memory.js';
 import { subtitleLibrary } from './subtitle-library.js';
 import { claimLegacyOnlineChoice, claimOnlineSubtitle, onlineSubtitleOwners, removeOwnedSubtitle, savedOnlineSubtitles, subtitleChoiceId } from './local-online-subtitles.js';
-import { watchlistUpdates } from '../../server/src/watchlist-updates.js';
+import { refreshWatchlistEdition, watchlistUpdates } from '../../server/src/watchlist-updates.js';
 import { identitySchema, workIdentity, episodeIdentity, restoreIdentities } from './source-identity-sync.js';
 import { SourceIdentities } from '../../server/src/source-identity.js';
 import { hideContinue, writeViewingProgress, saveSubtitleChoice } from './viewer-state.js';
@@ -433,21 +433,7 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
   if (p === '/metadata/status') return { tmdb: tmdb.enabled };
   if (p === '/genres') return [...new Set(catalog.cards(prof, q.type as any).flatMap(c => c.genres ?? []))].sort();
   if (p === '/search') return catalog.search(prof, q.q ?? '');
-  if (p === '/watchlist/refresh-one') {
-    db.db.exec('CREATE TABLE IF NOT EXISTS lite_watchlist_refresh(media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, attempted INTEGER NOT NULL)');
-    const now = Date.now();
-    const rows = db.all(`SELECT m.id,MAX(p.updated_at) AS watched FROM watchlist w JOIN media m ON m.id=w.media_id
-      JOIN source_media sm ON sm.media_id=m.id JOIN source_entries s ON s.id=sm.source_id
-      JOIN episodes e ON e.media_id=m.id JOIN progress p ON p.episode_id=e.id AND p.profile_id=w.profile_id
-      LEFT JOIN lite_watchlist_refresh r ON r.media_id=m.id
-      WHERE w.profile_id=? AND m.type!='movie' AND s.live=0 AND s.enabled=1 AND (p.position>0 OR p.completed=1)
-      AND sm.detail_at<? AND COALESCE(r.attempted,0)<? GROUP BY m.id ORDER BY watched DESC,m.id LIMIT 20`,prof,now-6*3600_000,now-30*60_000);
-    const candidate = catalog.kids.filter(rows,prof)[0];
-    if (!candidate) return {checked:false};
-    db.run('INSERT OR REPLACE INTO lite_watchlist_refresh VALUES(?,?)',candidate.id,now);
-    await sources.detail(candidate.id).catch(()=>{});
-    return {checked:true};
-  }
+  if (p === '/watchlist/refresh-one') return refreshWatchlistEdition(db, groups.saved(prof), prof, sources);
   if (p === '/watchlist') return watchlistUpdates(db, groups.saved(prof), prof, q.sort);
   if (parts[0] === 'watchlist' && parts[2] === 'group') {
     if (!q.savedEdition) throw new ApiFailure(400, 'missing-saved-edition');
@@ -600,7 +586,7 @@ function decorate(value: any): any {
   for (const [key, field] of Object.entries(value)) {
     if (typeof field === 'string' && field.startsWith('/api/images/')) {
       const image = db.get('SELECT * FROM source_images WHERE id=?', field.split('/').pop()!);
-      output[key] = image ? { __image: { url: image.url, headers: JSON.parse(image.headers) } } : undefined;
+      output[key] = image ? { __imageKey: image.id, __image: { url: image.url, headers: JSON.parse(image.headers) } } : undefined;
     } else output[key] = decorate(field);
   }
   return output;
@@ -613,10 +599,11 @@ self.onmessage = ({ data }) => {
     try {
       inRequest = true;
       await initialize(data.state, data.actor, data.config);
+      let sharedConflict = false;
       if (data.cloudShared && data.cloudShared.revision !== shared.revision) {
         const pending = data.path === '/lite/shared-accepted' ? undefined : shared.pending;
-        const value = rebaseShared(shared.value,pending,data.cloudShared.value);
-        applyShared(value); shared = {...data.cloudShared,...(pending ? {pending:value} : {})};
+        const value = rebaseShared(shared.value, pending, data.cloudShared.value, () => { sharedConflict = true; });
+        applyShared(value); shared = {...data.cloudShared,...(pending && value !== data.cloudShared.value ? {pending:value} : {})};
         sharedBaseline = JSON.stringify(sharedValue());
       }
       if (data.cloudSync) { applyRows(data.cloudSync.rows); syncState.revision = data.cloudSync.revision; syncState.protocol = data.cloudSync.protocol ?? 1; }
@@ -628,7 +615,7 @@ self.onmessage = ({ data }) => {
       sharedBaseline = JSON.stringify(value);
       published = database.export(); stamp = randomUUID();
       const resume = db.all('SELECT payload FROM lite_jobs WHERE profile=?', data.profile).map(r => JSON.parse(r.payload)).filter(r => ['queued', 'running'].includes(r.state)).map(r => r.id);
-      postMessage({ type: 'result', id: data.id, value: decorate(result), resume, state: { bytes: published, stamp, sync: syncState, shared }, syncRequest: { since: syncState.revision, changes: Object.values(syncState.pending).slice(0, 100) } });
+      postMessage({ type: 'result', id: data.id, value: decorate(result), resume, sharedConflict, state: { bytes: published, stamp, sync: syncState, shared }, syncRequest: { since: syncState.revision, changes: Object.values(syncState.pending).slice(0, 100) } });
     } catch (error: any) { postMessage({ type: 'failure', id: data.id, error: { status: error.statusCode ?? 502, code: error.error ?? error.message ?? 'execution_failed' } }); }
     finally { inRequest = false; }
   });

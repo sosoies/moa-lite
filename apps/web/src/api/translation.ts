@@ -90,7 +90,10 @@ export const savedTranslations = (episodeId: string, signal?: AbortSignal) =>
   api<SubtitleTrack[]>(`/episodes/${encodeURIComponent(episodeId)}/subtitles/translations`, { signal });
 export const patchTranslationConfig = (patch: TranslationConfigPatch) =>
   api<TranslationConfig>("/admin/translation/config", { method: "PATCH", body: { ...patch } });
-export const testTranslationKey = (id: string) => api<TranslationConfig>(`/admin/translation/keys/${encodeURIComponent(id)}/test`, { method: "POST" });
+export const testTranslationKey = (id: string, config: TranslationConfig) =>
+  api<TranslationConfig>(`/admin/translation/keys/${encodeURIComponent(id)}/test`, {
+    method: "POST", body: { expectedEndpoint: JSON.stringify([config.provider,config.baseUrl]), model:config.model }
+  });
 export const translationModels = () => api<{ models: string[] }>("/admin/translation/models");
 
 /** Readable message for server error codes; unknown codes fall back to a generic line. */

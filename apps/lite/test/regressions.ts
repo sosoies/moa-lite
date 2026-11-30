@@ -116,6 +116,8 @@ try {
   await api(a, `/sources/${sourceId}/install`, {});
   const filters = await api(a, `/sources/${sourceId}/filters`); assert.equal(filters.filters[0].kind, 'select');
   const preferences = await api(a, `/sources/${sourceId}/preferences`, { label: '브라우저 설정' }, 'PATCH'); assert.equal(preferences[0].value, '브라우저 설정');
+  // Applying the server's preference reference invalidates source reads. Settle it before measuring detail freshness.
+  await sync(a);
   const page = await api(a, `/sources/${sourceId}/browse`, { mode: 'popular', page: 1 }); assert.equal(page.items[0].title, 'Fixture Series');
   const search = await api(a, `/sources/${sourceId}/browse`, { mode: 'search', page: 1, q: 'Fixture' }); assert.equal(search.items.length, 2);
   const filtered = await api(a, `/sources/${sourceId}/browse`, { mode: 'search', page: 1, q: 'Fixture', selection: { revision: filters.revision, filters: [{ position: filters.filters[0].position, value: 1 }] } }); assert.equal(filtered.items.length, 2);
@@ -221,8 +223,16 @@ try {
   await a.evaluate(async account=>{await (await import('/testing/api.js' as string)).ageCache(account);},me.id);
   listVersion=1;
   const stale=await api(a,`/sources/${sourceId}/browse?mode=popular`);
-  await new Promise(resolve=>setTimeout(resolve,900));
+  // A completed fixture HTTP response still has to traverse the worker and its IndexedDB checkpoint.
+  // Read only the cached detail while waiting so a second browse cannot trigger another upstream refresh.
+  const deadline = Date.now() + 10000;
+  let cachedTitle = stale.items[0].title;
+  while (cachedTitle !== 'Updated Fixture Series' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    if (listCompleted > 0) cachedTitle = (await api(a, '/media/' + media.id + '?cached=1')).title;
+  }
   assert(listCompleted>0);
+  assert.equal(cachedTitle, 'Updated Fixture Series');
   const afterRefresh=await api(a,`/sources/${sourceId}/browse?mode=popular`);
   console.log('PASS completed background refresh persisted:',JSON.stringify({stale:stale.items[0].title,afterRefresh:afterRefresh.items[0].title,listCalls,listCompleted}));
   assert.equal(afterRefresh.items[0].title,'Updated Fixture Series');

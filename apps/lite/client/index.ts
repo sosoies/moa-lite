@@ -1,3 +1,4 @@
+import { subtitleScope, subtitleUrls } from '../../web/src/player/subtitle-urls';
 import {setPluginIndex} from './plugin-index';
 import { catalogFetch } from './catalog-fetch';
 import { finishLoginSession, loginGeneration, requestSession } from '../../web/src/lib/login-session.js';
@@ -12,7 +13,7 @@ import type { SyncChange } from '../sync-schema';
 import { restoreImageTickets, persistImageTickets, clearImageTickets } from './image-cache';
 let actor: Account | undefined, config: any, configAt = 0, sequence = 0, worker: Worker | undefined;
 const jobs = new Map<string, AbortController>(), hostRequests = new Map<number, AbortController>();
-const blobs = new Map<string, string>();
+
 const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('moa-lite') : undefined;
 let active: { id: number; resolve: (value: any) => void; reject: (error: Error) => void; cancel: () => void; read: boolean } | undefined;
 let bootstrap: Promise<void> | undefined;
@@ -119,6 +120,10 @@ export async function synchronize(force = true): Promise<void> {
       checkAccount();
       const result = await command('/lite/sync-state', 'GET', {}, state, undefined, response, response.shared);
       state = result.state; await writeState(account.id, state);
+      if (result.sharedConflict) {
+        sessionStorage.setItem('moa-lite.shared-conflict', account.id);
+        window.dispatchEvent(new Event('moa-lite:shared-conflict'));
+      }
       for (const key of Object.keys(response.rows)) tables.add(JSON.parse(key)[0]);
       sharedChanged ||= Boolean(response.shared);
       for (const change of submitted) delete pending[change.key];
@@ -143,33 +148,40 @@ export async function synchronize(force = true): Promise<void> {
   }).finally(() => { syncing = undefined; });
 }
 const imageTickets = new Map<string, {url: string; expires: number}>();
-async function materializeImages(value: any) {
-  restoreImageTickets(actor!.id, imageTickets);
+async function materializeImages(value: any, path: string, account: string, profile: string | null) {
+  function assertCurrentAccount() {
+    if (actor?.id !== account) throw Object.assign(new Error('account-changed'), {status:401});
+  }
+  assertCurrentAccount();
+  restoreImageTickets(account, imageTickets);
   const missing = new Map<string, any>();
-  const visit = (v: any) => { if (!v || typeof v !== 'object') return; if (v.__image) { const key = JSON.stringify(v.__image); if ((imageTickets.get(key)?.expires ?? 0) < Date.now()) missing.set(key, v.__image); } else for (const child of Object.values(v)) visit(child); };
+  const visit = (v: any) => { if (!v || typeof v !== 'object') return; if (v.__image) { const key = v.__imageKey ?? JSON.stringify(v.__image); if ((imageTickets.get(key)?.expires ?? 0) < Date.now()) missing.set(key, v.__image); } else for (const child of Object.values(v)) visit(child); };
   visit(value);
   const entries = [...missing];
   for (let i = 0; i < entries.length; i += 100) {
     const batch = entries.slice(i, i + 100), tickets = await cloud('/lite/images', {images: batch.map(([, image]) => image)});
+    assertCurrentAccount();
     batch.forEach(([key], index) => imageTickets.set(key, tickets[index]));
   }
-  if (entries.length) persistImageTickets(actor!.id, imageTickets);
-  const output = materialize(value);
+  if (entries.length) persistImageTickets(account, imageTickets);
+  const match = /^\/episodes\/([^/?]+)\/subtitles(?:\/|$)/.exec(path);
+  const episode = value?.episodeId ?? (match && decodeURIComponent(match[1])) ?? undefined;
+  const scope = subtitleScope(account,profile,episode);
+  const sessionId = path === '/playback' ? value?.sessionId : undefined;
+  if (sessionId) subtitleUrls.open(sessionId,scope);
+  const output = materialize(value,scope,sessionId);
   while (imageTickets.size > 2048) imageTickets.delete(imageTickets.keys().next().value!);
   return output;
 }
-function materialize(value: any): any {
+function materialize(value: any, scope: string, sessionId?: string): any {
   if (!value || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(materialize);
-  if (value.__image) return imageTickets.get(JSON.stringify(value.__image))?.url;
+  if (Array.isArray(value)) return value.map(item => materialize(item,scope,sessionId));
+  if (value.__image) return imageTickets.get(value.__imageKey ?? JSON.stringify(value.__image))?.url;
   const result: any = {};
   if (typeof value.__content === 'string') {
-    const key = actor!.id + ':' + value.id + ':' + value.__content;
-    if (!blobs.has(key)) blobs.set(key, URL.createObjectURL(new Blob([value.__content], { type: value.format === 'ass' ? 'text/x-ssa' : 'text/vtt' })));
-    result.url = blobs.get(key);
-    while (blobs.size > 64) { const oldest = blobs.keys().next().value!; URL.revokeObjectURL(blobs.get(oldest)!); blobs.delete(oldest); }
+    result.url = subtitleUrls.get(scope,value,sessionId);
   }
-  for (const [key, field] of Object.entries(value)) if (key !== '__content' && (key !== 'url' || !result.url)) result[key] = materialize(field);
+  for (const [key, field] of Object.entries(value)) if (key !== '__content' && (key !== 'url' || !result.url)) result[key] = materialize(field,scope,sessionId);
   return result;
 }
 async function local(path: string, body?: any, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal, profile: string | null = localStorage.getItem('moa.profile')) {
@@ -181,7 +193,7 @@ async function local(path: string, body?: any, method = body === undefined ? 'GE
     result.state.syncedAt = state?.syncedAt ?? 0;
     await writeState(account.id, result.state);
     if (!path.startsWith('/lite/job/')) for (const id of result.resume ?? []) queueMicrotask(() => runTranslation(id, profile));
-    return materializeImages(result.value);
+    return materializeImages(result.value,path,account.id,profile);
   });
 }
 function runTranslation(id: string, profile: string | null) {
@@ -213,7 +225,7 @@ export async function liteFetch(path: string, init: RequestInit): Promise<Respon
   const profile = new Headers(init.headers).get(PROFILE_HEADER) ?? localStorage.getItem('moa.profile');
   try {
     const endpoint = path.replace(/^\/api/, '');
-    if (endpoint.startsWith('/playback/') && init.method === 'DELETE') { releaseMedia(endpoint.split('/')[2]); releaseInline(endpoint.split('/')[2]); }
+    if (endpoint.startsWith('/playback/') && init.method === 'DELETE') { subtitleUrls.close(endpoint.split('/')[2]); releaseMedia(endpoint.split('/')[2]); releaseInline(endpoint.split('/')[2]); }
     if (remote.test(endpoint) && !endpoint.startsWith('/lite/plugin-data/')) {
       const generation = requestSession();
       const response = await fetch(path, init);
@@ -279,11 +291,12 @@ export async function afterLogout(account = actor?.id ?? localStorage.getItem('m
 }
 function resetRuntime() {
   setPluginIndex('');
+  sessionStorage.removeItem('moa-lite.shared-conflict');
   syncFailures = 0; syncRetryAt = 0; lastSync = 0;
   if (actor) clearImageTickets(actor.id);
   clearTimeout(syncTimer); for (const abort of jobs.values()) abort.abort();
   for (const abort of hostRequests.values()) abort.abort(); hostRequests.clear();
-  releaseAllMedia(); releaseAllInline(); for (const url of blobs.values()) URL.revokeObjectURL(url); blobs.clear(); imageTickets.clear();
+  releaseAllMedia(); releaseAllInline(); subtitleUrls.clear(); imageTickets.clear();
   active?.reject(Object.assign(new Error('login-required'), { status: 401 })); active = undefined;
   worker?.terminate(); worker = undefined; actor = undefined; bootstrap = undefined; config = undefined; configAt = 0;
   localStorage.removeItem('moa.profile');

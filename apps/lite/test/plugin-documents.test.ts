@@ -120,3 +120,27 @@ test('a pending offline source edit survives a concurrent plugin change and disj
   assert.deepEqual(rebased.sources, [{ id: 'one', enabled: 0, live: 1 }]);
   assert.deepEqual(rebased.plugins, latest.plugins);
 });
+
+test('overlapping device changes keep the committed package, its rollback and preferences together', () => {
+  const version = (name: string) => ({id:'one', code:name, sha256:name, installed_entry:name, preferences:name, type:'series', enabled:1});
+  const index = (name: string) => ({
+    sources:[version(name)], backups:[{source_id:'one', code:'from-'+name}], navigation:{tabs:[name]}, repositories:[]
+  });
+  const base = index('base'), pending = index('local'), remote = index('remote');
+  pending.sources[0].enabled = 0;
+  let conflicts = 0;
+  const result = rebaseShared(base, pending, remote, () => conflicts++);
+  assert(conflicts > 0);
+  assert.deepEqual(result, {...remote, sources:[{...version('remote'), enabled:0}]});
+  const removal = {...base, sources:[], backups:[]};
+  assert.equal(rebaseShared(base, removal, remote), remote);
+  assert.equal(rebaseShared(base, pending, {...removal, navigation:remote.navigation}).sources.length, 0);
+  assert.equal(rebaseShared(base, index('remote'), remote), remote, 'identical version changes need no additional write');
+});
+
+test('a server preference rotation wins over a stale package edit without replaying an expired secret reference', () => {
+  const base = {sources:[{id:'one', code:'v1', preferences:'old'}], backups:[], repositories:[]};
+  const pending = { ...base, sources:[{id:'one', code:'v2', preferences:'old'}], backups:[{source_id:'one', code:'v1', preferences:'old'}]};
+  const remote = { ...base, sources:[{preferences:'rotated', id:'one', code:'v1'}]};
+  assert.equal(rebaseShared(base,pending,remote), remote);
+});

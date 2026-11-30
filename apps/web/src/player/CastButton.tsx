@@ -27,7 +27,8 @@ export function CastButton(props: Props) {
   const lastPosition = useRef(0);
   current.current = props; latestSdk.current = sdk;
   const supportsAirPlay = typeof (video.current as AirPlayVideo | null)?.webkitShowPlaybackTargetPicker === 'function';
-  const direct = publicUrl(session.url) && !session.runtimeDependent && !Object.keys(session.headers ?? {}).length && session.transport !== 'connector' && !session.edl;
+  // Registration with the connector also happens for plain HTTPS media needing no tab credentials.
+  const direct = publicUrl(session.url) && !session.runtimeDependent && !Object.keys(session.headers ?? {}).length && !session.edl;
   const captionUrl = subtitle?.format === 'vtt' && !offset && publicUrl(subtitle.receiverUrl ?? subtitle.url)
     ? (subtitle.receiverUrl ?? subtitle.url) : undefined;
   const stop = async () => {

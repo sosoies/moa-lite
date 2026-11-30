@@ -1,3 +1,6 @@
+import { profileDataChanges } from './account-data.js';
+import { removedProfilePins } from './profile-pins.js';
+import {ApiFailure} from '../domain.js';
 import { changeDocument, type SyncChange, type SyncDocument } from './upstream-sync.js';
 import { updateDocument, type DocumentStore } from './documents.js';
 import { compareSyncEvents, requiresSyncV2, syncSchema, syncOrder } from '../sync-schema.js';
@@ -52,6 +55,11 @@ function legacyChoiceParents(doc: SyncDocument) {
     (['episodes','source_episodes','lite_episode_identity'].includes(table) && episodes.has(id));
 }
 
+export async function removedProfileData(store: DocumentStore, accountId: string, profiles?: Set<string>) {
+  const [changes,pins] = await Promise.all([profileDataChanges(store,accountId,profiles),removedProfilePins(store,accountId,profiles)]);
+  return [...changes,pins];
+}
+
 export async function synchronize(store: DocumentStore, accountId: string, input: any) {
   const changes = validateChanges(input); let result: ReturnType<typeof changeDocument>;
   const visible = (doc: SyncDocument, reply: ReturnType<typeof changeDocument>) => {
@@ -65,11 +73,14 @@ export async function synchronize(store: DocumentStore, accountId: string, input
   };
   if (!changes.changes.length) {
     const doc = (await store.get(`sync:${accountId}`)).value ?? { revision: 0, rows: {} };
+    if (doc.deleted) throw new ApiFailure(401,'login-required');
     return visible(doc, changeDocument(doc, changes));
   }
   for (const change of changes.changes) if (change.value && JSON.parse(change.key)[0] === 'profiles') change.value.account_id = accountId;
   changes.changes.sort((a, b) => syncOrder(a.key) - syncOrder(b.key));
-  await updateDocument(store, `sync:${accountId}`, (saved: SyncDocument | null) => {
+  const deletions = changes.changes.filter(change => change.value === null && JSON.parse(change.key)[0] === 'profiles');
+  await updateDocument(store, `sync:${accountId}`, (saved: (SyncDocument & {deleted?:boolean}) | null) => {
+    if (saved?.deleted) throw new ApiFailure(401,'login-required');
     const doc = saved ?? { revision: 0, rows: {} };
     const valid = [], rejected: string[] = [];
     const next = structuredClone(doc.rows);
@@ -113,6 +124,10 @@ export async function synchronize(store: DocumentStore, accountId: string, input
     for (const key of result.conflicts) result.rows[key] = doc.rows[key] ?? { version: 0, value: null };
     visible(doc, result);
     return doc;
-  });
+  }, 0, deletions.length ? async doc => {
+    const removed = deletions.filter(change => doc.rows[change.key]?.value === null);
+    const ids = new Set<string>(removed.map(change => JSON.parse(change.key)[1]));
+    return ids.size ? removedProfileData(store, accountId, ids) : [];
+  } : undefined);
   return result!;
 }

@@ -79,6 +79,9 @@ test('combined sync omits unchanged source code and relay avoids secrets reads; 
   const store = new Counted(), db = await authDatabase(), token = randomBytes(32).toString('base64url');
   db.prepare('INSERT INTO accounts(id,username,salt,hash,role,created_at) VALUES(?,?,?,?,?,?)').run('a', 'a', '00', '00', 'admin', Date.now());
   db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'), 'a', Date.now() + 60000, Date.now(), 0);
+  const other = randomBytes(32).toString('base64url');
+  db.prepare('INSERT INTO accounts(id,username,salt,hash,role,created_at) VALUES(?,?,?,?,?,?)').run('b','b','00','00','member',Date.now());
+  db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)').run(createHash('sha256').update(other).digest('hex'),'b',Date.now()+60000,Date.now(),0);
   await store.compareSet('auth', 0, Buffer.from(db.export()).toString('base64')); db.close();
   await store.compareSet('shared', 0, { repositories: [], sources: [{ code: 'large source '.repeat(10000) }] });
   let app: ReturnType<typeof createLiteApplication>;
@@ -118,10 +121,13 @@ test('combined sync omits unchanged source code and relay avoids secrets reads; 
     store.reset();
     const image = await fetch(origin + ticket.url, { headers });
     assert.equal(image.status, 200); assert.equal(await image.text(), 'synthetic-image');
-    assert.equal(image.headers.get('cache-control'), 'private, max-age=3600');
+    assert.equal(image.headers.get('cache-control'), 'private, no-cache');
+    assert.equal(image.headers.get('vary'), 'Cookie');
+    const conditional = { ...headers, 'If-None-Match': image.headers.get('etag')! };
+    assert.equal((await fetch(origin + ticket.url, { headers: conditional })).status, 304);
+    assert.equal((await fetch(origin + ticket.url, { headers: { ...conditional, Cookie: 'moa_session='+other } })).status, 403);
     assert.equal(image.headers.get('x-content-type-options'), 'nosniff');
-    // Cookie presence is sufficient; images never validate sessions against storage.
-    assert.equal((await fetch(origin + ticket.url, { headers: { Cookie: `__Host-moa_session=${'z'.repeat(43)}` } })).status, 200);
+    assert.equal((await fetch(origin + ticket.url, { headers: { Cookie: `__Host-moa_session=${'z'.repeat(43)}` } })).status, 401);
     assert.equal((await fetch(origin + ticket.url)).status, 401);
     for (const url of ['/api/lite/image?url=https://fixture.example.org/poster.png', '/api/lite/image?ticket=broken', '/api/lite/image?ticket=' + encodeURIComponent(encrypt({ url: 'https://fixture.example.org/poster.png', headers: {}, accountId: 'a', expires: Date.now() - 1 }, 'quota-test-secret-1234567890123456789'))]) {
       assert.equal((await fetch(origin + url, { headers })).status, 403);
@@ -137,6 +143,7 @@ test('combined sync omits unchanged source code and relay avoids secrets reads; 
     assert.deepEqual(store.rateCalls, []);
     const logout = await fetch(origin + '/__moa/api/logout', { method: 'POST', headers: { ...headers, 'X-Moa-Request': '1' }, body: '{}' });
     assert.equal(logout.status, 204, await logout.text());
+    assert.equal((await fetch(origin + ticket.url, { headers: conditional })).status, 401);
     assert.equal(store.rateCalls.length, 1); assert.match(store.rateCalls[0], /^auth:/);
     assert.equal((await fetch(origin + '/api/me', { headers })).status, 401);
   } finally { server.closeAllConnections(); await new Promise<void>(yes => server.close(() => yes())); }
@@ -145,12 +152,17 @@ test('combined sync omits unchanged source code and relay avoids secrets reads; 
 test('image tickets survive reloads, expire, stay bounded and remain account separated', () => {
   const rows = new Map<string, string>();
   const storage = { getItem: (key: string) => rows.get(key) ?? null, setItem: (key: string, value: string) => { rows.set(key, value); }, removeItem: (key: string) => { rows.delete(key); } } as Storage;
-  const tickets = new Map<string, ImageTicket>([['poster', { url: '/api/lite/image?ticket=opaque', expires: Date.now() + 60000 }], ['expired', { url: '/api/lite/image?ticket=old', expires: 1 }]]);
+  const poster = 'source-'+'a'.repeat(40), rawKey = JSON.stringify({url:'https://fixture.example.org',headers:{Authorization:'synthetic'}});
+  const tickets = new Map<string, ImageTicket>([[poster, { url: '/api/lite/image?ticket=opaque', expires: Date.now() + 60000 }], ['expired', { url: '/api/lite/image?ticket=old', expires: 1 }]]);
   persistImageTickets('a', tickets, storage);
   const restored = new Map<string, ImageTicket>(); restoreImageTickets('b', restored, storage); assert.equal(restored.size, 0);
-  restoreImageTickets('a', restored, storage); assert.deepEqual([...restored.keys()], ['poster']); assert.equal(restored.get('poster')?.url, tickets.get('poster')?.url);
-  for (let id = 0; id < 500; id++) tickets.set('key' + id, { url: '/api/lite/image?ticket=' + id, expires: Date.now() + 60000 });
-  persistImageTickets('a', tickets, storage); assert(JSON.parse([...rows.values()][0]).length <= 256);
+  restoreImageTickets('a', restored, storage); assert.deepEqual([...restored.keys()], [poster]); assert.equal(restored.get(poster)?.url, tickets.get(poster)?.url);
+  storage.setItem('moa-lite.image-tickets.b',JSON.stringify([[rawKey,tickets.get(poster)]]));
+  restoreImageTickets('b',restored,storage);
+  assert.equal(storage.getItem('moa-lite.image-tickets.b'),null);
+  tickets.set(rawKey,tickets.get(poster)!);
+  for (let id = 0; id < 500; id++) tickets.set('source-' + id.toString(16).padStart(40,'0'), { url: '/api/lite/image?ticket=' + id, expires: Date.now() + 60000 });
+  persistImageTickets('a', tickets, storage); assert.equal(JSON.parse([...rows.values()][0]).length,256); assert(![...rows.values()][0].includes('synthetic'));
   clearImageTickets('a', storage); assert.equal(rows.size, 0);
 });
 

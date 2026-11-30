@@ -461,11 +461,12 @@ export class Sources {
     const mapping = this.db.get('SELECT source_id FROM source_media WHERE media_id=?', id);
     return Boolean(mapping && this.reads.pending(mapping.source_id, 'detail:' + id));
   }
-  detail(id: string, force = false) {
+  // Watchlist badges need the completed observation before notifying the view, while still honoring freshness and retry policy.
+  detail(id: string, mode: boolean | 'wait-for-refresh' = false) {
     const mapping = this.db.get('SELECT source_id FROM source_media WHERE media_id=?', id);
-    return mapping ? this.trackRead(mapping.source_id, () => this.detailRead(id, force)) : Promise.resolve();
+    return mapping ? this.trackRead(mapping.source_id, () => this.detailRead(id, mode)) : Promise.resolve();
   }
-  private async detailRead(id: string, force: boolean) {
+  private async detailRead(id: string, mode: boolean | 'wait-for-refresh') {
     const mapping = this.db.get('SELECT * FROM source_media WHERE media_id=?', id);
     if (!mapping) return;
     if (this.removing.has(mapping.source_id)) throw new ApiFailure(409, 'source-removing');
@@ -477,8 +478,8 @@ export class Sources {
     const policy = this.catalog.details.policy(id);
     // A reset keeps episode rows for fallback but explicitly invalidates their navigation URLs.
     // Finish the replacement detail before a caller can use an address from the old generation.
-    return this.reads.read(mapping.source_id,cacheKey,{freshMs:policy.freshMs,staleMs:Infinity,emptyStaleMs:Infinity,background:mapping.detail_at>0,
-      empty:value=>value===false || (value===true && !hasEpisodes),force},(current,background)=>this.serial(mapping.source_id, async () => {
+    return this.reads.read(mapping.source_id,cacheKey,{freshMs:policy.freshMs,staleMs:Infinity,emptyStaleMs:Infinity,background:mapping.detail_at>0 && mode!=='wait-for-refresh',
+      empty:value=>value===false || (value===true && !hasEpisodes),force:mode===true},(current,background)=>this.serial(mapping.source_id, async () => {
       current();const row = this.row(mapping.source_id);
       const entry = JSON.parse(row.installed_entry || row.entry);
       const title=this.db.get('SELECT title FROM media WHERE id=?',id)?.title||'';

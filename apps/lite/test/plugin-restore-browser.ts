@@ -194,6 +194,26 @@ try {
         .filter((v) => v.path.startsWith('/api/'))
         .reduce((n, v) => n + v.bytes, 0)
   );
+  // Each isolated device edits the same snapshot from the sandbox SDK. Top-level keys added,
+  // changed or removed concurrently must survive edits to disjoint keys.
+  const storage = (p: Page) => ({
+    get: () => frame(p).locator('body').evaluate(() => (window as any).moa.storage.get()) as Promise<Record<string, unknown>>,
+    set: (value: Record<string, unknown>) => frame(p).locator('body').evaluate((_, data) => (window as any).moa.storage.set(data), value),
+  });
+  const left = storage(a), right = storage(b);
+  const [leftBefore,rightBefore] = await Promise.all([left.get(),right.get()]);
+  assert.deepEqual(leftBefore, {name:'프로필 데이터'});
+  assert.deepEqual(rightBefore, leftBefore);
+  await left.set({...leftBefore, language:'ko', removeMe:'old'});
+  assert.deepEqual(await right.set({...rightBefore, layout:'compact'}), {
+    name:'프로필 데이터', language:'ko', removeMe:'old', layout:'compact',
+  });
+  const [leftAfter,rightAfter] = await Promise.all([left.get(),right.get()]);
+  await right.set({...rightAfter, layout:'wide'});
+  delete leftAfter.removeMe;
+  assert.deepEqual(await left.set(leftAfter), {name:'프로필 데이터', language:'ko', layout:'wide'});
+  assert.deepEqual(await right.get(), {name:'프로필 데이터', language:'ko', layout:'wide'});
+  console.log('PASS two online devices merge independent SDK storage edits and deletion');
   await second.setOffline(true);
   await frame(b).getByRole('button', { name: '기억하기' }).click();
   await frame(b).locator('body[data-saved="오프라인 변경"]').waitFor();

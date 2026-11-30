@@ -15,8 +15,13 @@ const clampBatch = (value: number) => Math.min(BATCH_SIZE.max, Math.max(BATCH_SI
 const ENDPOINTS = { gemini: 'https://generativelanguage.googleapis.com/v1beta', openai: 'https://api.openai.com/v1' };
 
 export function TranslationSettings() {
-  const client = useQueryClient();
   const config = useTranslationConfig();
+  const endpoint = config.data && JSON.stringify([config.data.provider, config.data.baseUrl]);
+  return <TranslationSettingsForm key={endpoint} config={config} />;
+}
+
+function TranslationSettingsForm({ config }: { config: ReturnType<typeof useTranslationConfig> }) {
+  const client = useQueryClient();
   const { hash } = useLocation();
   const section = useRef<HTMLElement>(null);
   const [draft, setDraft] = useState('');
@@ -63,7 +68,7 @@ export function TranslationSettings() {
       for (let i = 0; i < ids.length; i += 3) {
         const results = await Promise.allSettled(ids.slice(i, i + 3).map(async id => {
           try {
-            const data = await testTranslationKey(id);
+            const data = await testTranslationKey(id,config.data!);
             client.setQueryData<TranslationConfig>(translationKeys.config, current => current ? {
               ...current, keys: current.keys.map(key => key.id === id ? data.keys.find(item => item.id === id) ?? key : key)
             } : data);

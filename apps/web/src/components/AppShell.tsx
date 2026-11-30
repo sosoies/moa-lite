@@ -128,6 +128,14 @@ function ProfileMenu({ profile }: { profile?: Profile }) {
 
 export function AppShell() {
   const scrolled = useScrolled();
+  const me = useMe();
+  const [conflictAccount, setConflictAccount] = useState(() => sessionStorage.getItem('moa-lite.shared-conflict'));
+  useEffect(() => {
+    const refresh = () => setConflictAccount(sessionStorage.getItem('moa-lite.shared-conflict'));
+    refresh();
+    window.addEventListener('moa-lite:shared-conflict', refresh);
+    return () => window.removeEventListener('moa-lite:shared-conflict', refresh);
+  }, []);
   const { tabs } = useNavigation();
   const sections = [...tabs.map(t => ({ to: tabPath(t.id), label: t.name, end: true })), { to: "/my-list", label: "내 목록", end: true }];
   const location = useLocation();
@@ -164,6 +172,10 @@ export function AppShell() {
       </header>
 
       <main className="page">
+        {conflictAccount && conflictAccount === me.data?.id && <div className="plugin-notice" role="status">
+          다른 기기와 동시에 바꾼 설치·탐색 설정은 먼저 저장된 값을 유지했어요. 필요한 변경을 다시 적용해 주세요.
+          <button type="button" onClick={() => { sessionStorage.removeItem('moa-lite.shared-conflict'); setConflictAccount(null); }}>확인</button>
+        </div>}
         <PluginScripts />
         <Outlet />
       </main>

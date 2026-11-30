@@ -68,11 +68,12 @@ page.setDefaultTimeout(15_000);
 const errors:string[]=[];
 page.on('pageerror',e=>errors.push(e.message));
 const direct:string[]=[];
+const timetable=Array.from({length:24},(_,i)=>({subject: i ? 'Unrated schedule '+i : 'Schedule fixture', time:'12:00'}));
 await context.route(/^https:\/\//,async route=>{
   const url=new URL(route.request().url());
   direct.push(url.host+url.pathname);
   const options={status:200,headers:{'Access-Control-Allow-Origin':'*','Content-Type':'application/json'}};
-  if(url.hostname==='api.anissia.net') return route.fulfill({...options,body:JSON.stringify({code:'ok',data:[{subject:'Schedule fixture',time:'12:00'}]})});
+  if(url.hostname==='api.anissia.net') return route.fulfill({...options,body:JSON.stringify({code:'ok',data:timetable})});
   if(url.hostname==='api.tvmaze.com') return route.fulfill({...options,body:JSON.stringify([{id:100,show:{type:'Scripted',name:'TV schedule fixture',network:{country:{code:'KR'}}},airdate:date}])});
   if(url.hostname==='graphql.anilist.co') {
     if(route.request().method()==='OPTIONS') return route.fulfill({status:204,headers:{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST','Access-Control-Allow-Headers':'content-type'}});
@@ -118,6 +119,15 @@ try {
   await frame('release-calendar').getByText('Calendar fixture',{exact:true}).waitFor();
   await frame('watchlist-news').getByText('Title fixture',{exact:true}).waitFor();
   await frame('anime-schedule').getByText('Schedule fixture',{exact:true}).waitFor();
+  const anime=frame('anime-schedule');
+  assert.equal(await anime.locator('button.anime').count(),24);
+  await anime.locator('button.anime').first().scrollIntoViewIfNeeded();
+  await anime.getByText('이미지 없음',{exact:true}).first().waitFor();
+  await anime.locator('button.anime').last().scrollIntoViewIfNeeded();
+  await anime.locator('#schedule-list').evaluate(() => new Promise<void>(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+  await anime.locator('.poster[data-loading]').first().waitFor({state:'hidden'});
+  const automaticSearches=outgoing.slice(startOut).filter(path=>path.endsWith('/search/multi')).length;
+  assert.ok(automaticSearches>0 && automaticSearches<=6, '24 timetable entries should load at most 6 automatic posters: '+automaticSearches);
   const cold=filter(payloads.slice(startReq));
   console.log('catalog provider home (synthetic)',JSON.stringify({requests:cold.length,replyBytes:cold.reduce((s,r)=>s+r.bytes,0),tmdb:outgoing.slice(startOut),device:direct.slice(startDirect)}));
   const warmStart=payloads.length;
@@ -141,20 +151,41 @@ try {
   await page.getByText('AniList review fixture',{exact:false}).first().waitFor();
   const shared=await store.get('shared');
   await pluginRoute(store,actor,'POST','/toggle/trending-titles',{revision:shared.value.plugins.find((p:any)=>p.id==='trending-titles').revision,enabled:false});
+  // Old installed packages used to request every title immediately. Exercise their host limits
+  // without duplicating the original script in a fixture.
+  const timetableId='anime-schedule', previous=shared.value.plugins.find((p:any)=>p.id===timetableId);
+  const legacy={...packages[timetableId],version:'1.3.6',script:`moa.on('ready',async()=>{
+    await moa.ui.open();
+    const result=await(await moa.fetch('https://api.anissia.net/anime/schedule/1')).json();
+    for(const row of result.data) await moa.metadata.lookup({title:row.subject,type:'anime'});
+    document.body.textContent='Legacy timetable finished';
+  });`};
+  await pluginRoute(store,actor,'POST','/install/'+timetableId,{revision:previous.revision,package:legacy});
+  const coldProfile=async(profile:string)=>{
+    await page.goto(origin+'/fixture-blank');
+    await page.evaluate(async profile=>{
+      for(const {name} of await indexedDB.databases())if(name)await new Promise<void>((done,fail)=>{const r=indexedDB.deleteDatabase(name);r.onsuccess=()=>done();r.onerror=()=>fail(r.error);});
+      localStorage.setItem('moa.profile',profile);
+    },profile);
+  };
+  await coldProfile(prof);
+  const beforeLegacy=outgoing.length;
+  await page.goto(origin+'/');
+  await anime.getByText('Legacy timetable finished').waitFor();
+  assert.equal(outgoing.slice(beforeLegacy).filter(path=>path.endsWith('/search/multi')).length,6);
+
   const kids='catalog-kids';
   await synchronize(store,actor.id,{since:0,protocol:2,changes:[{key:JSON.stringify(['profiles',kids]),base:0,
     value:{id:kids,name:'Kids fixture',color:'red',kids:1,created_at:stamp,account_id:actor.id,avatar:null}}]});
-  await page.goto(origin+'/fixture-blank');
-  await page.evaluate(async kids=>{
-    for(const {name} of await indexedDB.databases())if(name)await new Promise<void>((done,fail)=>{const r=indexedDB.deleteDatabase(name);r.onsuccess=()=>done();r.onerror=()=>fail(r.error);});
-    localStorage.setItem('moa.profile',kids);
-  },kids);
-  const restrictedStart=outgoing.length;
+  await coldProfile(kids);
+  const restrictedStart=outgoing.length, restrictedDirect=direct.length;
   await page.goto(origin+'/');
   await frame('korean-boxoffice').getByText(/이 프로필에서는 박스오피스를 표시하지 않아요/).waitFor();
   await frame('watchlist-news').getByText(/이 프로필에서는 작품 소식을 표시하지 않아요/).waitFor();
   await frame('release-calendar').getByText(/이 프로필에서는 외부 일정을 표시하지 않아요/).waitFor();
   assert.equal(await page.locator('iframe[title="'+names['trending-titles']+'"]').count(),0);
+  assert.equal(await page.locator('iframe[title="'+names[timetableId]+'"]').count(),0);
+  assert.equal(direct.slice(restrictedDirect).filter(x=>x.startsWith('api.anissia.net/')).length,0);
   assert.deepEqual(outgoing.slice(restrictedStart),[]);
   assert.deepEqual(errors,[]);
   console.log('PASS seven official packages including native credits/reviews; cached trending provider calls 0');

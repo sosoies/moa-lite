@@ -8,6 +8,7 @@ import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type CSSPr
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useMatch, useNavigate } from 'react-router-dom';
 import type { WebsitePlugin, WebsitePluginData, WebsitePluginPackage, WebsitePluginRuntime } from '@moa/shared';
+import { useProfiles } from '../../api/queries';
 import { api, ApiError, currentProfileId } from '../../lib/api';
 import { Button, ButtonLink, ConfirmDialog, IconButton } from '../../components/ui';
 import { registerCatalogHook } from './plugin-hooks';
@@ -88,7 +89,17 @@ const sdk = `
   });
 })();`;
 
-function PluginWindow({ plugin, player, inline = false, onClose }: { plugin: WebsitePluginRuntime; player?: Player; inline?: boolean; onClose?: () => void }) {
+type PluginWindowProps = { plugin: WebsitePluginRuntime; player?: Player; inline?: boolean; onClose?: () => void };
+function PluginWindow(props: PluginWindowProps) {
+  return props.plugin.id === 'anime-schedule' ? <TimetableWindow {...props} /> : <PluginFrame {...props} />;
+}
+function TimetableWindow(props: PluginWindowProps) {
+  // The external timetable has no age ratings. Apply this before loading even older installed packages.
+  const profiles = useProfiles();
+  const profile = profiles.data?.find(row => row.id === currentProfileId());
+  return profile?.kids === false ? <PluginFrame {...props} /> : null;
+}
+function PluginFrame({ plugin, player, inline = false, onClose }: PluginWindowProps) {
   const location = useLocation(), navigate = useNavigate();
   const client = useQueryClient();
   const page = useRef(location); page.current = location;
@@ -107,6 +118,7 @@ function PluginWindow({ plugin, player, inline = false, onClose }: { plugin: Web
   const [height, setHeight] = useState(320);
   const active = useRef(true);
   const session = useRef(currentProfileId());
+  const timetableLookups = useRef(0);
   const current = useRef(player); current.current = player;
   const canSend = () => active.current && granted.current && currentProfileId() === session.current;
   const context = () => { const p = current.current; return p ? { episodeId: p.episodeId, title: p.title, currentTime: p.getTime() } : null; };
@@ -216,7 +228,17 @@ function PluginWindow({ plugin, player, inline = false, onClose }: { plugin: Web
           if (typeof data.value?.url !== 'string' || data.value.url.length > 2048) throw new Error('주소를 확인해 주세요.');
           result = await api(`${runtimePath(plugin.id)}/request`, { method: 'POST', body: { url: data.value.url, revision: plugin.revision } });
         } else if (data.method === 'metadata.lookup' && installed.permissions.includes('metadata.read')) {
-          result = await api(`${runtimePath(plugin.id)}/metadata/lookup`, { method: 'POST', body: { revision: plugin.revision, query: data.value } });
+          // Older timetable packages request posters for every row immediately. Keep six automatic lookups
+          // per mounted iframe and allow a viewer to open any other title directly.
+          const { interactive, ...query } = data.value ?? {};
+          const automaticTimetableLookup = plugin.id === 'anime-schedule'
+            && !(interactive === true && navigator.userActivation?.isActive);
+          if (automaticTimetableLookup && timetableLookups.current >= 6) {
+            result = { provider: 'tmdb', status: 'unavailable' };
+          } else {
+            if (automaticTimetableLookup) timetableLookups.current++;
+            result = await api(`${runtimePath(plugin.id)}/metadata/lookup`, { method: 'POST', body: { revision: plugin.revision, query } });
+          }
         } else if (['metadata.credits','metadata.person','metadata.details'].includes(data.method) && installed.permissions.includes('metadata.read')) {
           const pathname = page.current.pathname, match = /^\/title\/([^/]+)\/?$/.exec(pathname);
           if (!match) throw new Error('작품 상세에서 열어 주세요.');

@@ -45,7 +45,7 @@ const previous = document.querySelector('#previous'), next = document.querySelec
 let generation = 0, active = 0, concurrency = 3, closed = false;
 const jobs = [], lookups = new Map(), images = new Map(), loading = new Map(), blobs = new Set();
 
-// Reserve one SDK slot for resize while preloading the week.
+// Reserve one SDK slot for panel resizing.
 function drain() {
   while (!closed && active < concurrency && jobs.length) {
     const job = jobs.shift(); active++;
@@ -60,11 +60,11 @@ const request = (run, priority = false) => new Promise((resolve, reject) => {
   jobs[priority ? 'unshift' : 'push']({ run, resolve, reject, generation }); drain();
 });
 
-async function lookup(title) {
+async function lookup(title, interactive = false) {
   if (typeof moa.metadata?.lookup !== 'function') return {};
   if (!lookups.has(title)) {
     const owner = generation;
-    const pending = request(() => moa.metadata.lookup({ title, type: 'anime' })).then(result => {
+    const pending = request(() => moa.metadata.lookup({ title, type: 'anime', ...(interactive ? { interactive: true } : {}) })).then(result => {
       if (!result || result.provider !== 'tmdb' || !['ready', 'unconfigured', 'restricted', 'unavailable'].includes(result.status)) throw new Error('Invalid title lookup');
       if (owner === generation && result.status === 'unavailable') lookups.delete(title);
       return result;
@@ -111,7 +111,22 @@ async function artwork(title, button) {
   delete poster.dataset.loading;
 }
 
+// Keep the entire timetable usable while only loading artwork visible in the horizontal list.
+const MAX_AUTOMATIC_ARTWORK = 6;
+let automaticArtwork = 0;
+const visiblePosters = new IntersectionObserver(entries => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting || !target.isConnected) continue;
+    visiblePosters.unobserve(target);
+    if (!lookups.has(target.dataset.title) && automaticArtwork >= MAX_AUTOMATIC_ARTWORK) continue;
+    if (!lookups.has(target.dataset.title)) automaticArtwork++;
+    target.querySelector('.poster').dataset.loading = '';
+    void artwork(target.dataset.title, target);
+  }
+});
+
 function resetArtwork() {
+  visiblePosters.disconnect(); automaticArtwork = 0;
   generation++;
   for (const job of jobs.splice(0)) job.reject(new Error('Cancelled'));
   for (const url of blobs) URL.revokeObjectURL(url);
@@ -151,7 +166,7 @@ for (const { id, name } of days) {
 }
 
 function render() {
-  retry.hidden = true; list.replaceChildren(); list.scrollLeft = 0;
+  visiblePosters.disconnect(); retry.hidden = true; list.replaceChildren(); list.scrollLeft = 0;
   const entries = cache.get(selected);
   list.hidden = !entries?.length;
   panel.setAttribute('aria-busy', String(!entries));
@@ -161,7 +176,7 @@ function render() {
     button.type = 'button'; button.className = 'anime'; time.className = 'time'; detail.className = 'detail'; title.className = 'title';
     time.textContent = /^\d{2}:\d{2}$/.test(entry.time) ? entry.time : '미정'; title.textContent = entry.subject;
     button.setAttribute('aria-label', `${time.textContent} ${entry.subject} MOA에서 검색`);
-    const poster = document.createElement('span'); poster.className = 'poster'; poster.dataset.loading = ''; poster.setAttribute('aria-hidden', 'true');
+    const poster = document.createElement('span'); poster.className = 'poster'; poster.setAttribute('aria-hidden', 'true');
     button.dataset.title = entry.subject; button.dataset.time = time.textContent;
     detail.append(time, title);
     if (entry.status === 'OFF' || entry.startDate > today()) {
@@ -170,11 +185,11 @@ function render() {
       note.textContent = entry.status === 'OFF' ? '결방' : `${entry.startDate} 첫 방송`;
       detail.append(note);
     }
-    button.append(poster, detail); item.append(button); list.append(item); void artwork(entry.subject, button);
+    button.append(poster, detail); item.append(button); list.append(item); visiblePosters.observe(button);
     button.onclick = async () => {
       button.disabled = true;
       try {
-        const result = await lookup(entry.subject);
+        const result = await lookup(entry.subject, true);
         if (!button.isConnected) return;
         await request(() => button.isConnected && moa.app.navigate(typeof result.mediaId === 'string' && result.mediaId ? `/title/${encodeURIComponent(result.mediaId)}` : `/search?q=${encodeURIComponent(entry.subject)}`), true);
       } catch { if (button.isConnected) status.textContent = '작품 화면으로 이동할 수 없어요.'; }
@@ -195,7 +210,6 @@ async function load(day = selected) {
       const entries = result.data.filter(entry => entry && typeof entry.subject === 'string' && entry.subject.trim() && entry.subject.length <= 200 && (!entry.endDate || entry.endDate >= today())).sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));
       cache.set(day, entries);
       if (day === selected) render();
-      else for (const entry of entries) void artwork(entry.subject);
     } catch {
       if (owner === generation && day === selected && !closed) {
         panel.setAttribute('aria-busy', 'false'); status.textContent = '작품을 불러올 수 없음'; retry.hidden = false;

@@ -8,7 +8,7 @@ import { RedisDocuments, MemoryDocuments, updateDocument, type DocumentStore } f
 import { authenticate, handleAuth, AuthCache, sessionToken } from './auth.js';
 import { decrypt, encrypt } from './secrets.js';
 import { profilePins } from './profile-pins.js';
-import { synchronize } from './sync.js';
+import { removedProfileData, synchronize } from './sync.js';
 import { sourceHttp } from './network.js';
 import { TranslationClient } from '../../server/src/translation/client.js';
 import { readTranslation, storeTranslation, translationView, patchTranslation, endpointId, keyId } from './translation-settings.js';
@@ -51,7 +51,12 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
   const authCache = new AuthCache(), limiter = new InstanceRateLimiter();
   const store: DocumentStore | null = backingStore && {
     get: key => backingStore.get(key),
-    transact: backingStore.transact?.bind(backingStore),
+    transact: backingStore.transact && (async changes => {
+      const auth = changes.some(change => change.key === 'auth' && change.write);
+      if (auth) authCache.invalidate();
+      try { return await backingStore.transact!(changes); }
+      finally { if (auth) authCache.invalidate(); }
+    }),
     rate: (key, limit, seconds) => backingStore.rate(key, limit, seconds),
     async compareSet(key, revision, value, ttl) {
       if (key === 'auth') authCache.invalidate();
@@ -82,22 +87,28 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         return;
       }
       if (path === '/api/lite/image' && req.method === 'GET') {
-        if (!sessionToken(req)) { json(res, 401, { error: 'login-required' }); return; }
+        const viewer = await authenticate(store, req, authCache);
+        if (!viewer) { json(res, 401, { error: 'login-required' }); return; }
         const ticket = url.searchParams.get('ticket');
         let image;
         try { image = ticket ? decrypt(ticket, secret) : null; }
         catch { throw Object.assign(new Error('invalid-image-ticket'), { statusCode: 403 }); }
-        if (!image || typeof image.accountId !== 'string' || !Number.isFinite(image.expires) || image.expires <= Date.now()) {
+        if (!image || image.accountId !== viewer.id || !Number.isFinite(image.expires) || image.expires <= Date.now()) {
           throw Object.assign(new Error('image-expired'), { statusCode: 403 });
         }
+        const etag = '"' + createHash('sha256').update(ticket!).digest('base64url') + '"';
+        const cacheHeaders = { 'Cache-Control': 'private, no-cache', Vary: 'Cookie', ETag: etag };
+        if (req.headers['if-none-match'] === etag) { res.writeHead(304, cacheHeaders); res.end(); return; }
         const wire = await (options.transport ?? sourceHttp)({url:image.url,headers:image.headers}, abort.signal);
         if (wire.statusCode !== 200 || !/^image\/(?:png|jpe?g|webp|gif|avif|bmp|x-icon)(?:;|$)/i.test(wire.contentType)) throw new Error('invalid-image');
-        res.writeHead(200, { 'Content-Type': wire.contentType, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' });
+        res.writeHead(200, { 'Content-Type': wire.contentType, ...cacheHeaders, 'X-Content-Type-Options': 'nosniff' });
         res.end(Buffer.from(wire.bytes, 'base64')); return;
       }
       const refreshSession = path === '/api/lite/sync' || path === '/api/me';
-      // Permission changes on another instance must apply before starting playback or a paid request.
-      if (['/api/lite/access','/api/lite/translate','/api/admin/translation/models'].includes(path) || path.startsWith('/api/admin/translation/keys/')) authCache.invalidate();
+      // Recheck the role before privileged operations and the permission before playback or a paid request.
+      const adminAction = path.startsWith('/api/admin/') || (path === '/api/lite/shared' && req.method === 'PUT') ||
+        /^\/api\/lite\/plugins\/(install|toggle|remove|rollback|data)\//.test(path);
+      if (adminAction || ['/api/lite/access','/api/lite/translate','/api/lite/source-preferences'].includes(path)) authCache.invalidate();
       const actor = await authenticate(store, req, authCache, refreshSession ? { res, secure: origin.startsWith('https:') } : undefined);
       if (!actor) { json(res, 401, { error: 'login-required' }); return; }
       let input: any = {}; if (raw.length) { try { input = JSON.parse(raw.toString('utf8')); } catch { json(res, 400, { error: 'invalid-json' }); return; } }
@@ -130,13 +141,6 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         if (input.accountId !== undefined && input.accountId !== actor.id) { json(res, 401, { error: 'account-changed' }); return; }
         if (input.sharedRevision !== undefined && (!Number.isSafeInteger(input.sharedRevision) || input.sharedRevision < 0)) throw new Error('invalid-sync');
         const result = await synchronize(store, actor.id, input);
-        if (actor.profileGate) {
-          for (const change of input.changes) {
-            if (change.value !== null || result.rows[change.key]?.value !== null) continue;
-            const [table, profile] = JSON.parse(change.key);
-            if (table === 'profiles') await profilePins(store,actor.id,sessionToken(req)!,'forget',{profile});
-          }
-        }
         let shared, pluginDelta;
         if (input.sharedRevision !== undefined) {
           const row = await readShared(store,secret);
@@ -155,11 +159,14 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
       const purge = /^\/api\/admin\/accounts\/([\w-]{1,80})\/data$/.exec(path);
       if (purge && req.method === 'DELETE') {
         admin();
+        if ((await store.get('sync:' + purge[1])).value?.deleted) {
+          res.writeHead(204); res.end(); return;
+        }
         await updateDocument(store, `sync:${purge[1]}`, (doc: any) => {
           doc ??= { revision: 0, rows: {} };
           for (const key of Object.keys(doc.rows)) doc.rows[key] = { version: ++doc.revision, value: null };
           return doc;
-        });
+        }, 0, () => removedProfileData(store, purge[1]));
         res.writeHead(204); res.end(); return;
       }
       if (path === '/api/lite/source-preferences' && req.method === 'POST') {
@@ -200,7 +207,7 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
       }
       if (path === '/api/lite/config') {
         if (req.headers['x-moa-access-version'] !== '1' && (actor.permissions.length < 3 || actor.profileGate)) {
-          json(res,409,{error:'client-update-required'}); return;
+          json(res,403,{error:'client-update-required'}); return;
         }
         json(res, 200, { ...catalogKeyView(secrets.catalogKeys), tmdb: safeTmdb(secrets.tmdb ?? {}), translation: {...translationView(readTranslation(secrets)),keys:[]} }); return; }
       if (path === '/api/lite/tmdb' && req.method === 'POST') {
@@ -227,6 +234,8 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
       if (testKeyId && req.method === 'POST') {
         admin();
         const cfg = readTranslation(secrets), key = cfg.apiKeys.find(k => keyId(k) === testKeyId);
+        if ((input.expectedEndpoint !== undefined && input.expectedEndpoint !== endpointId(cfg)) ||
+            (input.model !== undefined && input.model !== cfg.model)) throw Object.assign(new Error('translation-config-changed'), {statusCode:409});
         if (!key) throw Object.assign(new Error('translation-key-not-found'), { statusCode:404 });
         let result: {ok:boolean;error?:string} = {ok:true};
         try {

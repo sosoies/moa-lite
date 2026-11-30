@@ -79,11 +79,15 @@ try {
   await second.getByRole('button',{name:'1번 키 검사'}).waitFor();
   assert.equal(await second.locator('body').innerText().then(text=>text.includes('test-only-synthetic-key')),false);
   if (process.env.MOA_UI_INSPECTION) await second.screenshot({path:resolve(process.env.MOA_UI_INSPECTION,'translation.png')});
+  await second.getByLabel('추가할 API 키').fill('synthetic-draft-for-first-provider');
   const service=first.getByRole('combobox',{name:'번역 서비스'});
   await service.click();
   await first.getByRole('option',{name:'OpenAI',exact:true}).click();
   await first.getByRole('combobox',{name:'번역 모델'}).filter({hasText:'gpt-4o-mini'}).waitFor();
   assert.equal(await first.getByRole('button',{name:'1번 키 검사'}).count(),0);
+  await second.evaluate(()=>window.dispatchEvent(new Event('moa-lite:changed')));
+  await second.getByRole('combobox',{name:'번역 모델'}).filter({hasText:'gpt-4o-mini'}).waitFor();
+  assert.equal(await second.getByLabel('추가할 API 키').inputValue(),'','a provider change discards the draft for the previous address');
   await first.getByLabel('추가할 API 키').fill('test-synthetic-openai-key');
   await first.getByRole('button',{name:'키 저장',exact:true}).click();
   await first.getByRole('button',{name:'1번 키 검사'}).waitFor();

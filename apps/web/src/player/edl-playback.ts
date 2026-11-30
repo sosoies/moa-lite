@@ -86,12 +86,14 @@ export function attachEdl(video: HTMLVideoElement, streams: BrowserEdlStream[], 
     try {
       if (first) source.duration = duration;
       const position = Math.min(duration, Math.max(0, first ? start : video.currentTime));
+      // At the exact end, initialize and append the final clip before seeking to the end.
+      const lookupTime = position >= duration ? Math.max(0,duration - 0.001) : position;
       const pending = new Map<BrowserEdlStream['type'], {index: number; bytes: Uint8Array<ArrayBuffer>}>();
       // Register all tracks before appending the first initialization segment. Chromium
       // disallows adding another track after it has established the playback pipeline.
       if (first) {
         for (const track of timelines) {
-          const index = track.parts.findIndex(part => part.end > Math.min(position, duration - 0.001));
+          const index = track.parts.findIndex(part => part.end > lookupTime);
           const bytes = await fetchClip(track.parts[index].url,signal);
           signal.throwIfAborted();
           track.mime = configuration(bytes,track.type);
@@ -100,7 +102,7 @@ export function attachEdl(video: HTMLVideoElement, streams: BrowserEdlStream[], 
         }
       }
       for (const track of timelines) {
-        const idx = track.parts.findIndex(part => part.end > position);
+        const idx = track.parts.findIndex(part => part.end > lookupTime);
         if (idx < 0) continue;
         const buffer = track.buffer;
         if (buffer && buffer.buffered.length && track.loaded.size > 2) {

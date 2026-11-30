@@ -200,9 +200,24 @@ try {
   await one.setOffline(true);
   await a.evaluate(() => { (globalThis as any).testNow = Date.now; Date.now = () => (globalThis as any).testNow() + 61000; });
   await api(a, '/settings', { autoplayDelay: 8, nextEpisodeLeadSeconds: 90 }, 'PATCH');
+  const sourcePath = '/sources/' + sourceId;
+  const initialType = (await api(b, '/sources')).find((row: any) => row.id === sourceId).type;
+  const [draftType, committedType] = ['movie', 'series', 'anime'].filter(type => type !== initialType);
+  await api(a, sourcePath, { type:draftType }, 'PATCH');
+  await api(b, sourcePath, { type:committedType }, 'PATCH');
+  await sync(b);
+  const committedRevision = (await store.get('shared')).revision;
   await a.evaluate(() => { Date.now = (globalThis as any).testNow; delete (globalThis as any).testNow; });
   await one.setOffline(false); await sync(a); await sync(b); assert.equal((await api(b, '/settings')).autoplayDelay, 8);
   assert.equal((await api(b, '/settings')).nextEpisodeLeadSeconds, 90);
+  assert.equal((await api(a, '/sources')).find((row: any) => row.id === sourceId).type, committedType);
+  assert.equal(await a.evaluate(() => sessionStorage.getItem('moa-lite.shared-conflict')), me.id);
+  assert.equal((await store.get('shared')).revision, committedRevision, 'conflict-only convergence should not upload another revision');
+  await a.goto(origin + '/title/' + media.id);
+  const conflictNotice = a.getByRole('status').filter({hasText:'먼저 저장된 값'});
+  await conflictNotice.getByRole('button', {name:'확인'}).click();
+  assert.equal(await a.evaluate(() => sessionStorage.getItem('moa-lite.shared-conflict')), null);
+  await api(a, sourcePath, { type:initialType }, 'PATCH'); await sync(a); await sync(b);
   for (const invalid of [-1, 601, 0.5, '60']) {
     await assert.rejects(api(b, '/settings', { nextEpisodeLeadSeconds: invalid }, 'PATCH'), /invalid-next-episode-lead/);
   }
@@ -372,9 +387,11 @@ try {
   assert.equal(await a.locator('.subtitle-overlay').getAttribute('data-background'), 'soft');
   await a.getByRole('button', { name: 'PIP', exact: true }).click({ force: true });
   await a.waitForFunction(() => !!(window as any).documentPictureInPicture?.window?.document.querySelector('video'));
-  assert(await a.evaluate(() => {
+  assert(await a.evaluate(async () => {
     const w = (window as any).documentPictureInPicture.window;
-    return w.document.querySelector('video') === (window as any).__pipVideo && !!w.document.querySelector('.subtitle-cue')?.textContent;
+    const url = w.document.querySelector('video track')?.src;
+    return w.document.querySelector('video') === (window as any).__pipVideo && !!w.document.querySelector('.subtitle-cue')?.textContent
+      && url?.startsWith('blob:') && (await (await w.fetch(url)).text()).includes('WEBVTT');
   }));
   await a.evaluate(() => (window as any).documentPictureInPicture.window.close());
   await a.waitForFunction(() => document.querySelector('video') === (window as any).__pipVideo);

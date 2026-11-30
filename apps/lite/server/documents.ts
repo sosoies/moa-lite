@@ -94,10 +94,15 @@ export class MemoryDocuments implements DocumentStore {
     this.rates.set(key, row); return ++row.count <= limit;
   }
 }
-export async function updateDocument<T>(store: DocumentStore, key: string, transform: (value: any) => T | Promise<T>, ttl = 0) {
+export async function updateDocument<T>(store: DocumentStore, key: string, transform: (value: any) => T | Promise<T>, ttl = 0,
+  related?: (value: T) => Promise<DocumentChange[]>) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const row = await store.get(key), value = await transform(structuredClone(row.value));
-    if (await store.compareSet(key, row.revision, value, ttl)) return { revision: row.revision + 1, value };
+    const changes = await related?.(value);
+    const saved = changes?.length
+      ? await store.transact!([{key, revision: row.revision, write: {value}}, ...changes])
+      : await store.compareSet(key, row.revision, value, ttl);
+    if (saved) return { revision: row.revision + 1, value };
   }
   throw new Error('storage-conflict');
 }

@@ -18,7 +18,7 @@ import {checkSubtitleAlignment} from './src/player/subtitle-sync';
 const video = document.querySelector('video');
 const source = (type, path) => ({type,segments:[{url:location.origin+path,start:1,length:1},{url:location.origin+path,start:0,length:1}]});
 window.separate = () => window.stopSplit = attachSeparateMedia(video,[source('video','/color'),source('audio','/tone')],0,msg=>window.failure=msg);
-window.start = () => window.stopEdl = attachEdl(video,[source('video','/color'),source('audio','/tone')],0,msg=>window.failure=msg);
+window.start = (start=0) => window.stopEdl = attachEdl(video,[source('video','/color'),source('audio','/tone')],start,msg=>window.failure=msg);
 window.color = () => { const ctx=document.createElement('canvas').getContext('2d'); ctx.drawImage(video,0,0); return Array.from(ctx.getImageData(0,0,1,1).data); };
 window.align = async () => {
  let r=12,t=12;
@@ -30,13 +30,13 @@ window.align = async () => {
  try {return await checkSubtitleAlignment(candidate,{subtitles:[reference]},new AbortController().signal,false);}
  finally {urls.forEach(url=>URL.revokeObjectURL(url));}
 };
-window.receiver = (blocked) => {
+window.receiver = (sessionOverrides) => {
  const slot=document.createElement('div'); document.body.append(slot);
  const root=createRoot(slot);
  window.airplay=[];
  video.webkitShowPlaybackTargetPicker = () => {video.webkitCurrentPlaybackTargetIsWireless=true;video.dispatchEvent(new Event('webkitcurrentplaybacktargetiswirelesschanged'));};
  root.render(createElement(CastButton,{
-   session:{sessionId:'receiver',episodeId:'one',url:'https://video.invalid/clip.mp4',mime:'video/mp4',headers:blocked?{Referer:'https://fixture.invalid/'}:{}},
+   session:{sessionId:'receiver',episodeId:'one',url:'https://video.invalid/clip.mp4',mime:'video/mp4',transport:'connector',headers:{},...sessionOverrides},
    subtitle:{id:'local',format:'vtt',label:'한국어',url:'blob:'+location.origin+'/local'},offset:0,
    video:{current:video},onProgress:()=>{},onAirPlay:async media=>window.airplay.push(media)
  }));
@@ -96,6 +96,13 @@ try {
   await page.waitForFunction(()=> (window as any).states?.some((s:string)=>s==='captions'||s==='unsupported'));
   assert.equal(requests.some(path=>path.startsWith('/api')),false);
   await page.evaluate(()=> (window as any).stopEdl());
+  for (const start of [2,200]) {
+    await page.evaluate(t=> (window as any).start(t),start);
+    await page.waitForFunction(()=> (window as any).failure || (document.querySelector('video')?.readyState??0)>=2);
+    assert.equal(await page.evaluate(()=> (window as any).failure),undefined);
+    assert.equal(await video.evaluate((v:HTMLVideoElement)=>v.currentTime),2);
+    await page.evaluate(()=> (window as any).stopEdl());
+  }
   await page.evaluate(()=>{ (window as any).separate(); });
   await page.waitForFunction(()=> !!(window as any).failure || (document.querySelector('audio')?.readyState??0)>=2);
   assert.equal(await page.evaluate(()=>(window as any).failure),undefined);
@@ -105,11 +112,16 @@ try {
   await video.evaluate((v:HTMLVideoElement)=>v.pause());
   await page.waitForFunction(()=>document.querySelector('audio')!.paused);
   await page.evaluate(()=> (window as any).stopSplit());
-  await page.evaluate(()=> (window as any).receiver(true));
-  await page.getByRole('button',{name:'TV 스트리밍'}).click();
-  assert(await page.getByRole('button',{name:'AirPlay 준비'}).isDisabled());
-  await page.evaluate(()=> (window as any).closeReceiver());
-  await page.evaluate(()=> (window as any).receiver(false));
+  for (const restricted of [
+    {headers:{Referer:'https://fixture.invalid/'}}, {headers:{Cookie:'synthetic=1'}}, {runtimeDependent:true},
+    {url:'blob:https://fixture.invalid/synthetic'}, {edl:{kind:'separate',streams:[]}},
+  ]) {
+    await page.evaluate(session=>(window as any).receiver(session),restricted);
+    await page.getByRole('button',{name:'TV 스트리밍'}).click();
+    assert(await page.getByRole('button',{name:'AirPlay 준비'}).isDisabled());
+    await page.evaluate(()=> (window as any).closeReceiver());
+  }
+  await page.evaluate(()=> (window as any).receiver({}));
   await page.getByRole('button',{name:'TV 스트리밍'}).click();
   await page.getByRole('button',{name:'AirPlay 준비'}).click();
   assert.deepEqual(await page.evaluate(()=> (window as any).airplay),[{url:'https://video.invalid/clip.mp4',mime:'video/mp4'}]);

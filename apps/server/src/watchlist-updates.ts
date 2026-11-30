@@ -1,4 +1,5 @@
 import type { MediaCard } from '@moa/shared';
+import type { Sources } from './sources.js';
 import type { Store } from './db.js';
 
 /** An unseen count is only meaningful for the last watched edition and a complete local observation. */
@@ -34,4 +35,24 @@ export function watchlistUpdates(db: Store, cards: MediaCard[], profile: string,
   });
   // saved() supplies the stable saved-time order for ties and for unknown updates.
   return sort === 'updated' ? result.sort((a,b) => (b.episodesUpdatedAt ?? 0) - (a.episodesUpdatedAt ?? 0)) : result;
+}
+
+
+export async function refreshWatchlistEdition(db: Store, cards: MediaCard[], profile: string, sources: Pick<Sources,'detail'>) {
+  // saved() supplies the most recently watched, profile-visible edition of each group.
+  const editions = cards.flatMap(card => card.resumeMediaId ? [card.resumeMediaId] : []);
+  if (!editions.length) return {checked:false};
+  db.db.exec('CREATE TABLE IF NOT EXISTS lite_watchlist_refresh(media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, attempted INTEGER NOT NULL)');
+  const now = Date.now();
+  const candidate = db.get(`SELECT m.id FROM json_each(?) watched JOIN media m ON m.id=watched.value
+    JOIN source_media sm ON sm.media_id=m.id JOIN source_entries s ON s.id=sm.source_id
+    JOIN episodes e ON e.media_id=m.id JOIN progress p ON p.episode_id=e.id AND p.profile_id=?
+    LEFT JOIN lite_watchlist_refresh r ON r.media_id=m.id
+    WHERE m.type!='movie' AND s.live=0 AND s.enabled=1 AND (p.position>0 OR p.completed=1)
+      AND sm.detail_at<? AND COALESCE(r.attempted,0)<?
+    GROUP BY m.id ORDER BY MAX(p.updated_at) DESC,m.id LIMIT 1`, JSON.stringify(editions),profile,now-6*3600_000,now-30*60_000);
+  if (!candidate) return {checked:false};
+  db.run('INSERT OR REPLACE INTO lite_watchlist_refresh VALUES(?,?)',candidate.id,now);
+  await sources.detail(candidate.id,'wait-for-refresh').catch(()=>{});
+  return {checked:true};
 }

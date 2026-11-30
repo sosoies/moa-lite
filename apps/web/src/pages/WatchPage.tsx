@@ -1,3 +1,4 @@
+import { subtitleUrls } from '../player/subtitle-urls';
 import { SubtitleSyncControls } from '../player/SubtitleSyncControls';
 import { checkSubtitleAlignment, subtitleAlignmentReference, type RenderAlignment } from '../player/subtitle-sync';
 import { Anime4kStatusNote, type Anime4kStatus } from '../player/Anime4kStatusNote';
@@ -91,7 +92,12 @@ function useSession(episodeId: string, startOverride: number | null) {
   }, [episodeId, audioTrackId, streamId, compatible, attempt]);
 
   const switchAudio = (id: string, at: number) => { failedStreams.current.clear(); resumeAt.current = at; setSession(null); setAudioTrackId(id); };
-  const changeStream = (id: string, at: number) => { resumeAt.current = at; setSession(null); setStreamId(id); };
+  const changeStream = (id: string, at: number) => {
+    resumeAt.current = at;
+    setSession(null);
+    setAudioTrackId(undefined); // Audio indexes belong to the selected source.
+    setStreamId(id);
+  };
   const switchStream = (id: string, at: number) => { failedStreams.current.clear(); changeStream(id, at); };
   const advanceStream = (at: number) => {
     if (!session?.streams?.length || session.streamId === undefined) return false;
@@ -108,7 +114,7 @@ function useSession(episodeId: string, startOverride: number | null) {
   const retry = (at: number, recovering = false) => {
     if (!recovering) failedStreams.current.clear();
     resumeAt.current = at; setSession(null);
-    if (import.meta.env.VITE_MOA_LITE === '1' && error) setStreamId(undefined);
+    if (import.meta.env.VITE_MOA_LITE === '1' && error) { setStreamId(undefined); setAudioTrackId(undefined); }
     setAttempt(n => n + 1);
   };
   return { retry, session, error, switchAudio, audioTrackId, switchStream, advanceStream, compatible, switchCompatibility };
@@ -137,6 +143,21 @@ export function WatchPage() {
   const [speedChoice, setSpeedChoice] = useState<{ profile: string | null; rate: number }>();
   const speed = speedChoice?.profile === profile ? speedChoice.rate : 1;
   const [carry, setCarry] = useState<SubtitleCarry | null>(null);
+  const releaseCarry = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => releaseCarry.current?.(), []);
+  useEffect(() => {
+    if (carry && carry.episodeId !== episodeId) {
+      releaseCarry.current?.();
+      releaseCarry.current = undefined;
+      setCarry(null);
+    }
+  }, [episodeId]);
+  const carryTrack = (next: SubtitleCarry | null) => {
+    const previous = releaseCarry.current;
+    releaseCarry.current = subtitleUrls.hold(next?.track?.url);
+    previous?.();
+    setCarry(next);
+  };
   const uploadUrls = useRef(new Set<string>());
   useEffect(() => () => { for (const url of uploadUrls.current) URL.revokeObjectURL(url); uploadUrls.current.clear(); }, []);
   // A stable portal slot can move into a Document PiP window without remounting the player.
@@ -144,7 +165,7 @@ export function WatchPage() {
   useLayoutEffect(() => { if (slot.ownerDocument === document) fullscreenHost.current?.append(slot); }, [slot]);
   const pip = useDocumentPip(slot, fullscreenHost);
   // The fullscreen target survives episode changes; only playback state resets.
-  return <div className="watch-fullscreen-host" ref={fullscreenHost}>{createPortal(<WatchPlayer key={episodeId} episodeId={episodeId} speed={speed} onSpeed={rate => setSpeedChoice({ profile, rate })} fullscreenHost={fullscreenHost} pip={pip} carry={carry?.episodeId === episodeId ? carry : null} onCarry={setCarry} uploadUrls={uploadUrls} />, slot)}</div>;
+  return <div className="watch-fullscreen-host" ref={fullscreenHost}>{createPortal(<WatchPlayer key={episodeId} episodeId={episodeId} speed={speed} onSpeed={rate => setSpeedChoice({ profile, rate })} fullscreenHost={fullscreenHost} pip={pip} carry={carry?.episodeId === episodeId ? carry : null} onCarry={carryTrack} uploadUrls={uploadUrls} />, slot)}</div>;
 }
 
 function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentPip, carry, onCarry, uploadUrls }: { speed: number; onSpeed: (rate: number) => void; carry: SubtitleCarry | null; onCarry: (carry: SubtitleCarry | null) => void; uploadUrls: RefObject<Set<string>>; episodeId: string; fullscreenHost: RefObject<HTMLDivElement | null>; pip: ReturnType<typeof useDocumentPip> }) {
@@ -201,6 +222,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const failPlayback = useRef<(message:string)=>void>(()=>{});
   const [fatal, setFatal] = useState<string | null>(null);
   const [subtitle, setSubtitle] = useState<SubtitleTrack | null>(() => carry?.track ?? null);
+  useLayoutEffect(() => subtitleUrls.hold(subtitle?.url),[subtitle?.url]);
   const [resumeChip, setResumeChip] = useState(false);
   const [nextDismissed, setNextDismissed] = useState(false);
   const [nextCancelled, setNextCancelled] = useState(false);

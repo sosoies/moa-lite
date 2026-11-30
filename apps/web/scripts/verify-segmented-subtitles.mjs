@@ -49,7 +49,7 @@ try {
   const base = server.resolvedUrls.local[0];
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH ?? chromium.executablePath(), args: ['--autoplay-policy=no-user-gesture-required'] });
   const errors = [];
-  async function scenario(format, { interrupt = false, segmented = true, uniform = false, enabled = true, referenceUrl = '/fixture/reference.vtt', mismatch = false } = {}) {
+  async function scenario(format, { interrupt = false, segmented = true, uniform = false, enabled = true, referenceUrl = '/fixture/reference.vtt', mismatch = false, audioFallback = false } = {}) {
     const authored = mismatch ? reference.map((_, i) => 12 + 5.6 * i)
       : uniform ? reference.map(time => time - 3.25) : candidate;
     const context = await browser.newContext({ viewport: { width: 640, height: 360 } });
@@ -96,9 +96,12 @@ try {
       const json = data => route.fulfill({ json: data });
       if (path === '/api/me') return json({ id: 'synthetic', role: 'admin' });
       if (path === '/api/playback') {
-        const { episodeId } = route.request().postDataJSON();
-        return json({ sessionId: `s-${episodeId}`, episodeId, mediaId: 'm', mediaTitle: 'Fixture', mediaType: 'anime', mode: 'direct', mime: 'video/mp4',
-          url: '/fixture/video.mp4', startPosition: 0, duration: reference.at(-1) + 10, subtitles: episodeId === 'e1' ? [target, ...(referenceUrl ? [original] : [])] : [original], audioTracks: [] });
+        const { episodeId, streamId = '0', audioTrackId } = route.request().postDataJSON();
+        if (audioFallback && streamId === '1' && audioTrackId != null) return route.fulfill({ status: 400 });
+        const audioTracks = audioFallback && streamId === '0' ? [{ id:'0',label:'기본 음성' },{ id:'1',label:'다른 음성' }] : [];
+        return json({ sessionId: `s-${episodeId}-${streamId}-${audioTrackId ?? 'default'}`, episodeId, mediaId: 'm', mediaTitle: 'Fixture', mediaType: 'anime', mode: 'direct', mime: 'video/mp4',
+          url: '/fixture/video.mp4', startPosition: 0, duration: reference.at(-1) + 10, subtitles: episodeId === 'e1' ? [target, ...(referenceUrl ? [original] : [])] : [original], audioTracks,
+          ...(audioFallback && { streamId, streams:[{id:'0',label:'First'},{id:'1',label:'Second'}] }) });
       }
       if (path === '/api/settings') return json({ defaultSubtitleLang: 'ko', autoFetchSubtitles: false, autoplayNext: false, translationMode: 'manual', experimentalSubtitleSync: enabled, experimentalSegmentedSubtitleSync: segmented, subtitlePreserveAss: true });
       if (path === '/api/media/m') return json({ id: 'm', title: 'Fixture', type: 'anime', provider: { id: 'test', kind: 'local', name: 'local' }, seasons: [] });
@@ -119,6 +122,19 @@ try {
       await page.goto(new URL('tests/fixtures/player.html', base).href);
       await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
       await page.evaluate(() => document.querySelector('video').pause());
+      if (audioFallback) {
+        await page.getByRole('button', { name: '자막 및 음성', exact: true }).dispatchEvent('click');
+        const nextRequest = check => page.waitForRequest(req => new URL(req.url()).pathname === '/api/playback' && check(req.postDataJSON()));
+        const audioRequest = nextRequest(body => body.audioTrackId === '1');
+        await page.getByRole('button', { name: '다른 음성', exact: true }).click();
+        await audioRequest;
+        await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
+        const next = nextRequest(body => body.streamId === '1');
+        await page.locator('video').evaluate(video => video.dispatchEvent(new Event('error')));
+        assert.equal((await next).postDataJSON().audioTrackId, undefined);
+        await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
+        return;
+      }
       async function seek(t) {
         await page.evaluate(t => { document.querySelector('video').currentTime = t; }, t);
         await page.waitForFunction(t => {
@@ -316,6 +332,7 @@ try {
       await page.waitForFunction(() => document.querySelector('.sync-value')?.textContent === '0.0초');
     } catch (error) { console.error(messages.slice(-25), errors); throw error; } finally { release(); await context.close(); }
   }
+  await scenario('vtt', { audioFallback: true });
   await scenario('vtt');
   await scenario('ass');
   for (const interrupt of ['episode', 'track', 'nudge']) await scenario('vtt', { interrupt });
