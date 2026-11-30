@@ -264,7 +264,8 @@ try {
       await p.goto(`${base}/search?q=검증`);
       await p.waitForFunction(() => document.querySelectorAll('a.poster-card').length === 48);
       const resumed = p.locator('a.poster-card').first();
-      assert.equal(await resumed.getAttribute('href'), '/title/watched');
+      // The first 48 raw cards also render before the watched edition is resolved.
+      await p.waitForFunction(() => document.querySelector('a.poster-card')?.getAttribute('href') === '/title/watched');
       await resumed.click();
       await p.waitForURL('**/title/watched');
       await p.waitForFunction(() => !!document.querySelector('a[href="/watch/watched-1"]'));
