@@ -353,7 +353,7 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
           if (!applied) throw new ApiFailure(500, 'subtitle-save-failed');
           return track(c.content, c.format, { id: applied.id, label: c.creatorName + ' · 한국어', lang: 'ko', source: 'online', default: true });
         }
-        const queryKey = JSON.stringify(query);
+        const queryKey = JSON.stringify([5, query]);
         db.run('DELETE FROM lite_searches WHERE expires<=?', Date.now());
         const previous = db.get('SELECT * FROM lite_searches WHERE profile=? AND episode=? AND expires>? ORDER BY expires DESC LIMIT 1', prof, id, Date.now());
         const saved = previous && JSON.parse(previous.payload);
