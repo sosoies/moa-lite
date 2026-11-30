@@ -1,3 +1,4 @@
+import { claimLegacyOnlineChoice, claimOnlineSubtitle, onlineSubtitleOwners, removeOwnedSubtitle, savedOnlineSubtitles, subtitleChoiceId } from './local-online-subtitles.js';
 import { watchlistUpdates } from '../../server/src/watchlist-updates.js';
 import { identitySchema, workIdentity, episodeIdentity, restoreIdentities } from './source-identity-sync.js';
 import { SourceIdentities } from '../../server/src/source-identity.js';
@@ -69,6 +70,7 @@ async function initialize(state: any, account: Account, settings: any) {
     CREATE TABLE IF NOT EXISTS lite_searches(id TEXT PRIMARY KEY,profile TEXT NOT NULL,episode TEXT NOT NULL,payload TEXT NOT NULL,expires INTEGER NOT NULL)`);
   identitySchema(db);
   availabilitySchema(db);
+  onlineSubtitleOwners(db);
   database.onWrite = checkpoint;
   sharedBaseline = JSON.stringify(shared.pending ?? shared.value ?? sharedValue());
 }
@@ -192,8 +194,11 @@ function admin() { if (actor.role !== 'admin') throw new ApiFailure(403, 'admin-
 function episode(id: string) { const row = db.get('SELECT e.*,m.title AS original_title,m.type FROM available_episodes e JOIN media m ON m.id=e.media_id WHERE e.id=?', id); if (!row) throw new ApiFailure(404, 'episode-not-found'); return row; }
 function normalizedSubtitle(content: string, format: string) { return host('api', { path: '/lite/convert', body: { content, format } }); }
 function track(content: string, format: 'ass' | 'vtt', extra: any, identity = content): any {
-  const digest = createHash('sha256').update(JSON.stringify([format, identity])).digest('hex');
-  return { ...extra, choiceId: extra.source + ':' + digest, format, __content: content };
+  return { ...extra, choiceId: subtitleChoiceId(extra.source,format,identity), format, __content: content };
+}
+function onlineTrack(row: Record<string, any>, selected = false) {
+  return track(row.content, row.format, { id: row.id, label: row.creator_name + ' · 한국어', lang:'ko', source:'online',
+    provenance:{creatorName:row.creator_name,sourceUrl:row.source_url}, ...(selected && {default:true}) });
 }
 function jobView(record: any) {
   const doc = subtitleDocument(record.content, record.format);
@@ -240,7 +245,7 @@ async function playback(pid: string, body: any): Promise<PlaybackSession> {
       subtitles.push(track(converted.content, converted.format, { id: `extension-${i}`, label: sub.label || `자막 ${i + 1}`, source: 'extension', lang: /한국|korean|\bko\b/i.test(sub.label ?? '') ? 'ko' : undefined }));
     } catch { /* A failing optional subtitle must not prevent playback. */ }
   }
-  for (const row of db.all('SELECT * FROM online_subtitles WHERE episode_id=?', ep.id)) subtitles.push(track(row.content, row.format, { id: row.id, label: row.creator_name + ' · 한국어', lang: 'ko', source: 'online', provenance: { creatorName: row.creator_name, sourceUrl: row.source_url } }));
+  for (const row of savedOnlineSubtitles(db,groups,pid,ep.id)) subtitles.push(onlineTrack(row));
   for (const row of db.all('SELECT payload FROM lite_jobs WHERE episode=? AND profile=?', ep.id, pid)) { const view = jobView(JSON.parse(row.payload)); if (view.track) subtitles.push(view.track); }
   const progress = list.find(episode => episode.id === ep.id)?.progress;
   const savedPosition = !progress?.completed ? progress?.position ?? 0 : 0;
@@ -404,7 +409,11 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
     if (parts[2] === 'subtitles') {
       if (parts[3] === 'choice' && method === 'PUT') {
         catalog.kids.assert(ep.media_id, prof);
-        return saveSubtitleChoice(db, prof, ep.id, body.choice, body.migrate === true);
+        db.transaction(() => {
+          saveSubtitleChoice(db,prof,ep.id,body.choice,body.migrate === true);
+          claimLegacyOnlineChoice(db,prof,ep.id,body.choice);
+        });
+        return;
       }
       if (parts[3] === 'translate') return startJob(id, prof, body);
       if (parts[3] === 'translations') return db.all('SELECT payload FROM lite_jobs WHERE episode=? AND profile=?', id, prof).map(r => jobView(JSON.parse(r.payload)).track).filter(Boolean);
@@ -419,12 +428,27 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
         if (method === 'POST') {
           const row = db.get('SELECT * FROM lite_searches WHERE id=? AND profile=? AND episode=? AND expires>?', body.searchId, prof, id, Date.now());
           const saved = row && JSON.parse(row.payload);
-          const c = (Array.isArray(saved) ? saved : saved?.result?.candidates)?.find((c: any) => c.id === body.candidateId);
-          if (!c) throw new ApiFailure(409, 'subtitle-search-expired');
-          const uuid = randomUUID(); db.run('INSERT OR IGNORE INTO online_subtitles VALUES(?,?,?,?,?,?,?,?,?)', uuid, id, c.creatorName, c.sourceUrl, c.format, c.content, hash(c.content), randomUUID(), Date.now());
-          const applied = db.get('SELECT id FROM online_subtitles WHERE episode_id=? AND creator_name=? AND content_hash=?', id, c.creatorName, hash(c.content));
-          if (!applied) throw new ApiFailure(500, 'subtitle-save-failed');
-          return track(c.content, c.format, { id: applied.id, label: c.creatorName + ' · 한국어', lang: 'ko', source: 'online', default: true });
+          const local = savedOnlineSubtitles(db,groups,prof,id);
+          if (saved?.localIds) {
+            const selected = local.find(row => row.id === body.candidateId && saved.localIds.includes(row.id));
+            if (!selected) throw new ApiFailure(409, 'subtitle-search-expired');
+            return onlineTrack(selected,true);
+          }
+          const candidate = (Array.isArray(saved) ? saved : saved?.result?.candidates)?.find((c: any) => c.id === body.candidateId);
+          if (!candidate) throw new ApiFailure(409, 'subtitle-search-expired');
+          const choice = subtitleChoiceId('online',candidate.format,candidate.content);
+          const existing = local.find(row => row.choice_id === choice);
+          if (existing) return onlineTrack(existing,true);
+          let applied: Record<string, any> | undefined;
+          db.transaction(() => {
+            const digest = hash(candidate.content);
+            db.run('INSERT OR IGNORE INTO online_subtitles VALUES(?,?,?,?,?,?,?,?,?)',randomUUID(),id,candidate.creatorName,candidate.sourceUrl,
+              candidate.format,candidate.content,digest,randomUUID(),Date.now());
+            applied = db.get('SELECT * FROM online_subtitles WHERE episode_id=? AND creator_name=? AND content_hash=?',id,candidate.creatorName,digest);
+            if (!applied) throw new ApiFailure(500,'subtitle-save-failed');
+            claimOnlineSubtitle(db,prof,applied.id,choice);
+          });
+          return onlineTrack(applied!,true);
         }
         const queryKey = JSON.stringify([5, query]);
         db.run('DELETE FROM lite_searches WHERE expires<=?', Date.now());
@@ -432,12 +456,17 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
         const saved = previous && JSON.parse(previous.payload);
         // Short cooldown for failures, longer reuse for successful searches.
         // Explicit retries bypass both, without changing the title identity.
-        const cached = previous && reuseSubtitleSearch(saved, queryKey, q.refresh === '1');
-        const response = cached ? saved.result : await host('api', { path: '/lite/subtitles', body: query });
+        const local = q.refresh === '1' || Object.keys(override).length ? [] : savedOnlineSubtitles(db,groups,prof,id);
+        const localIds = local.map(row => row.id);
+        const sameLocal = local.length && saved?.queryKey === queryKey && JSON.stringify(saved.localIds) === JSON.stringify(localIds);
+        const cached = !local.length && previous && reuseSubtitleSearch(saved, queryKey, q.refresh === '1');
+        const candidates = local.map(row => ({id:row.id,creatorName:row.creator_name,sourceUrl:row.source_url,format:row.format,
+          filename:'저장된 자막.' + row.format,matchedEpisode:query.episode,confidence:1}));
+        const response = local.length ? {candidates,partial:false,issues:[]} : cached ? saved.result : await host('api', { path: '/lite/subtitles', body: query });
         // Accept a response from the previous deployment during rolling updates.
         const result = Array.isArray(response) ? { candidates: response, partial: false, issues: [] } : response;
-        const searchId = cached ? previous.id : randomUUID(), expiresAt = cached ? previous.expires : Date.now() + subtitleSearchTtl(result);
-        if (!cached) db.run('INSERT INTO lite_searches VALUES(?,?,?,?,?)', searchId, prof, id, JSON.stringify({queryKey, result}), expiresAt);
+        const searchId = cached || sameLocal ? previous!.id : randomUUID(), expiresAt = cached || sameLocal ? previous!.expires : Date.now() + (local.length ? 5*60_000 : subtitleSearchTtl(result));
+        if (!cached && !sameLocal) db.run('INSERT INTO lite_searches VALUES(?,?,?,?,?)', searchId, prof, id, JSON.stringify(local.length ? {queryKey,localIds} : {queryKey,result}), expiresAt);
         let cacheBytes = 0, cacheEntries = 0;
         for (const entry of db.all('SELECT id,length(CAST(payload AS BLOB)) AS bytes FROM lite_searches ORDER BY rowid DESC')) {
           cacheBytes += entry.bytes;
@@ -446,7 +475,7 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
         return { searchId, expiresAt, query, resolvedTitle: query.title, partial: result.partial, issues: result.issues,
           autoApply: !query.warnings.length, candidates: result.candidates.map(({ content: _content, ...c }: any) => c) };
       }
-      if (method === 'DELETE') { db.run('DELETE FROM online_subtitles WHERE id=? AND episode_id=?', parts[3], id); return; }
+      if (method === 'DELETE') { removeOwnedSubtitle(db,prof,id,parts[3]); return; }
     }
   }
   if (parts[0] === 'translations') { const job = getJob(id, prof); if (method === 'DELETE') job.state = 'cancelled'; if (parts[2] === 'priority') job.startAt = body.startAt; if (method !== 'GET') { job.revision++; saveJob(job); return; } return jobView(job); }

@@ -20,6 +20,10 @@ const translationFetch: typeof fetch = async (_url, init) => {
 const reviewSource = source.replace("imageUrl:'https://fixture.example.org/poster.png'","imageUrl:'https://fixture.example.org/poster.png',imageHeaders:{'User-Agent':'fixture-required'}") + '\nDefaultExtension.prototype.getVideoList = async function(){return [{url:"https://media.fixture.example.org/play?id=123",quality:"720p",subtitles:[{file:"WEBVTT\\n\\n00:00:00.000 --> 00:00:02.000\\ninline subtitle\\n",label:"inline"}]}]};';
 let listVersion=0,listCalls=0,listCompleted=0; const posterHeaders: any[]=[];
 const detailSource = `
+  const originalSearch = DefaultExtension.prototype.search;
+  DefaultExtension.prototype.search = function(query, ...args) {
+    return query === 'alternate-edition-fixture' ? {list:[{name:'Alternate Fixture',link:'/alt-fixture'}],hasNextPage:false} : originalSearch.call(this,query,...args);
+  };
   const originalDetail = DefaultExtension.prototype.getDetail;
   DefaultExtension.prototype.getDetail = async function(url) {
     const detail = await originalDetail.call(this, url);
@@ -166,7 +170,7 @@ try {
   assert.equal(playback.subtitles.length, 1);
   assert.match(await a.evaluate(async url => (await fetch(url)).text(),playback.subtitles[0].url),/inline subtitle/);
   let subtitleRequests=0, partialSearch=false;
-  await a.route('**/api/lite/subtitles',async route=>{
+  await one.route('**/api/lite/subtitles',async route=>{
     subtitleRequests++;
     await route.fulfill({json:{candidates:[{id:'candidate-1',creatorName:'테스트 작성자',sourceUrl:'https://example.org/post',filename:'03.vtt',format:'vtt',content:'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n검색된 자막\n',confidence:.9}],partial:partialSearch,issues:partialSearch?[{kind:'timeout'}]:[]}});
   });
@@ -246,5 +250,48 @@ try {
   assert(await a.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await a.screenshot({ path: resolve(artifacts, 'diagnostics-mobile.png') });
   console.log('PASS administrator diagnostics, explicit refresh only and desktop/mobile layout');
+  await select(a,profile.id);
+  const alternate = (await api(a,`/sources/${sourceId}/browse`,{mode:'search',page:1,q:'alternate-edition-fixture'})).items[0];
+  const alternateDetail = await api(a,'/media/'+alternate.id);
+  const alternateEpisode = alternateDetail.seasons[0].episodes.find((e:any)=>e.number===detail.seasons[0].episodes[0].number).id;
+  await api(a,'/media/'+alternate.id+'/group',{action:'merge',otherId:media.id},'PATCH');
+  await api(a,`/episodes/${episodeId}/subtitles/choice`,{choice:applied.choiceId},'PUT');
+  const alternatePath=`/episodes/${alternateEpisode}/subtitles/online`;
+  const beforeReuse=subtitleRequests;
+  const reusable=await api(a,alternatePath);
+  assert.equal(subtitleRequests,beforeReuse);
+  assert.equal(reusable.candidates.length,1);assert(!('content' in reusable.candidates[0]));
+  const reused=await api(a,alternatePath,{searchId:reusable.searchId,candidateId:reusable.candidates[0].id});
+  assert.equal(reused.choiceId,applied.choiceId);assert.match(reused.url,/^blob:/);
+  assert.match(await a.evaluate(async url=>(await fetch(url)).text(),reused.url),/검색된 자막/);
+  await api(a,`/episodes/${alternateEpisode}/subtitles/choice`,{choice:reused.choiceId},'PUT');
+  assert((await api(a,'/playback',{episodeId:alternateEpisode})).subtitles.some((t:any)=>t.choiceId===applied.choiceId));
+  await api(a,'/media/'+alternate.id+'/group',{action:'separate'},'PATCH');
+  await assert.rejects(api(a,alternatePath,{searchId:reusable.searchId,candidateId:reusable.candidates[0].id}),/subtitle-search-expired/);
+  assert(!(await api(a,'/playback',{episodeId:alternateEpisode})).subtitles.some((t:any)=>t.source==='online'));
+  await api(a,'/media/'+alternate.id+'/group',{action:'merge',otherId:media.id},'PATCH');
+  await select(a,second.id);
+  assert(!(await api(a,'/playback',{episodeId})).subtitles.some((t:any)=>t.source==='online'));
+  await select(a,profile.id);await sync(a);
+  const otherDevice=await browser.newContext(), remotePage=await pageFor(otherDevice);
+  await login(remotePage,'admin');await select(remotePage,profile.id);await sync(remotePage);
+  const restored=await api(remotePage,'/playback',{episodeId:alternateEpisode});
+  assert.equal(restored.subtitleChoiceId,applied.choiceId);
+  assert(!restored.subtitles.some((t:any)=>t.source==='online'),'only the choice travels to another device');
+  await otherDevice.close();
+  await a.evaluate(async () => {
+    const runtime=await import('/testing/api.js' as string); await runtime.beforeLogout();
+    const result=await fetch('/__moa/api/logout',{method:'POST',headers:{'X-Moa-Request':'1','Content-Type':'application/json'},body:'{}'});
+    if (!result.ok) throw Error('logout-failed');
+    await runtime.afterLogout();
+  });
+  assert.equal(await a.evaluate(async url=>{try{await fetch(url);return true;}catch{return false;}},reused.url),false);
+  // The logged-out runtime drops all object URLs. Re-opening the same authenticated
+  // account restores its existing local body without contacting a subtitle provider.
+  const signedInAgain=await pageFor(one);
+  await login(signedInAgain,'admin');await select(signedInAgain,profile.id);
+  assert((await api(signedInAgain,'/playback',{episodeId:alternateEpisode})).subtitles.some((t:any)=>t.choiceId===applied.choiceId));
+  assert.equal(subtitleRequests,beforeReuse);
+  console.log('PASS profile-owned local subtitle reuse, edition split, fresh-device choice only and logout Blob revocation');
   console.log('P1/P2 browser regressions passed');
 } finally { await browser.close(); await new Promise<void>(resolve=>server.close(()=>resolve())); }
