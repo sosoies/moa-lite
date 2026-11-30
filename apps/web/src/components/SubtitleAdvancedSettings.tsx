@@ -81,6 +81,14 @@ export function SubtitleAdvancedSettings({ settings: s, admin, save }: { setting
             <button role="switch" aria-checked={s.skipTranslationWithoutSubtitles} aria-label="자막이 없는 영상은 자동 번역 안 함" className={cx('switch', s.skipTranslationWithoutSubtitles && 'is-on')}
               onClick={() => save({ skipTranslationWithoutSubtitles: !s.skipTranslationWithoutSubtitles })}><i /></button>
           </div>
+          {([
+            ['experimentalSubtitleSync', '자동 싱크 맞춤', '온라인 한국어 자막을 같은 영상의 일본어·영어 대사 시각과 비교해요.'],
+            ['experimentalSegmentedSubtitleSync', '구간별 싱크 맞춤', '오프닝 전후에 시차가 한 번 바뀌는 영상도 맞춰요.'],
+          ] as const).map(([key, label, detail]) => <div className="setting" key={key}>
+            <div><b>{label}</b><small>{detail}</small></div>
+            <button role="switch" aria-label={label} aria-checked={!!s[key]} disabled={key === 'experimentalSegmentedSubtitleSync' && !s.experimentalSubtitleSync}
+              className={cx('switch', s[key] && 'is-on')} onClick={() => save({ [key]: !s[key] })}><i /></button>
+          </div>)}
           {admin && <RequestControls />}
         </div>
       )}

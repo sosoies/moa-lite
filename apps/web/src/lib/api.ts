@@ -83,6 +83,7 @@ async function request<T>(path: string, init: ApiInit, auth: boolean): Promise<T
     }
     throw new ApiError(response.status, data?.error ?? "http-error", data?.message);
   }
+  if (!auth && profile && document.documentElement.hasAttribute('data-moa-catalog-hook')) return (await import('../features/plugins/plugin-hooks')).transformPluginCatalog(path,data as T,profile);
   return data as T;
 }
 

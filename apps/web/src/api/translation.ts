@@ -10,6 +10,9 @@ export type TranslatedRange = TranslationJob["translatedRanges"][number];
 export type TranslationMode = Settings["translationMode"];
 export const translationModeOf = (settings?: Settings): TranslationMode => settings?.translationMode ?? "manual";
 export interface TranslationConfigPatch {
+  provider?: TranslationConfig["provider"];
+  expectedEndpoint?: string;
+  baseUrl?: string;
   /** Legacy single key; the UI uses addKeys. */
   apiKey?: string;
   addKeys?: string[];
@@ -44,7 +47,7 @@ export type JimakuQuery = JimakuSearch["query"];
 
 /** Server limit for the original subtitle text. */
 export const TRANSLATION_MAX_BYTES = 1024 * 1024;
-export const TRANSLATION_MAX_KEYS = 8;
+export const TRANSLATION_MAX_KEYS = 20;
 export const BATCH_SIZE = { min: 10, max: 300, default: 120 };
 export const REQUEST_INTERVAL_MS = { min: 0, max: 60_000, default: 1000 };
 export const RETRY_COUNT = { min: 0, max: 5, default: 2 };
@@ -87,6 +90,7 @@ export const savedTranslations = (episodeId: string, signal?: AbortSignal) =>
   api<SubtitleTrack[]>(`/episodes/${encodeURIComponent(episodeId)}/subtitles/translations`, { signal });
 export const patchTranslationConfig = (patch: TranslationConfigPatch) =>
   api<TranslationConfig>("/admin/translation/config", { method: "PATCH", body: { ...patch } });
+export const testTranslationKey = (id: string) => api<TranslationConfig>(`/admin/translation/keys/${encodeURIComponent(id)}/test`, { method: "POST" });
 export const translationModels = () => api<{ models: string[] }>("/admin/translation/models");
 
 /** Readable message for server error codes; unknown codes fall back to a generic line. */
@@ -94,15 +98,18 @@ export function translationErrorMessage(code?: string): string {
   const known: Record<string, string> = {
     "translation-not-configured": "관리자가 번역 설정을 마치지 않았어요.",
     "translation-disabled": "관리자가 자막 번역을 꺼 두었어요.",
+    "translation-config-changed": "번역 서비스나 모델이 변경됐어요. 설정을 다시 확인해 주세요.",
+    "translation-endpoint-invalid": "인증 정보나 쿼리가 없는 공개 HTTPS API 주소를 입력해 주세요.",
+    "permission-denied": "자막 번역 권한이 없어요.",
     "translation-queue-full": "번역 대기열이 가득 찼어요. 잠시 후 다시 시도해 주세요.",
     "translation-permission-denied": "번역 서비스 접근 권한이 없어요. 관리자가 키 권한을 확인해 주세요.",
     "translation-credit-exhausted": "번역 서비스 잔액이나 할당량이 소진됐어요.",
-    "translation-key-invalid": "Gemini API 키가 올바르지 않아요. 관리자에게 알려 주세요.",
+    "translation-key-invalid": "API 키가 올바르지 않아요. 관리자에게 알려 주세요.",
     "translation-model-invalid": "설정된 번역 모델을 쓸 수 없어요. 관리자에게 알려 주세요.",
     "translation-model-unavailable": "번역 모델을 지금 사용할 수 없어요. 잠시 후 다시 시도해 주세요.",
-    "translation-request-rejected": "Gemini가 이 자막의 번역 요청을 거절했어요.",
-    "translation-quota": "Gemini 사용 한도를 넘었어요. 관리자에게 알려 주세요.",
-    "translation-unavailable": "Gemini가 응답하지 않았어요. 잠시 후 다시 시도해 주세요.",
+    "translation-request-rejected": "번역 서비스가 이 자막의 번역 요청을 거절했어요.",
+    "translation-quota": "번역 API 사용 한도를 넘었어요. 관리자에게 알려 주세요.",
+    "translation-unavailable": "번역 서비스가 응답하지 않았어요. 잠시 후 다시 시도해 주세요.",
     "translation-invalid-response": "번역 결과가 올바르지 않았어요. 다시 시도해 주세요.",
     "translation-incomplete": "일부 자막을 번역하지 못했어요. 다시 시도하면 이어서 번역해요.",
     "translation-subtitle-too-large": "자막 파일이 너무 커요. 1MB 이하만 번역할 수 있어요.",
@@ -110,7 +117,7 @@ export function translationErrorMessage(code?: string): string {
     "translation-job-not-found": "번역 작업을 찾지 못했어요. 다시 시도해 주세요.",
     "translation-failed": "번역하지 못했어요. 다시 시도해 주세요.",
     "translation-batch-invalid": "묶음당 자막 수는 10–300 사이로 정해 주세요.",
-    "translation-too-many-keys": "키는 최대 8개까지 등록할 수 있어요.",
+    "translation-too-many-keys": "키는 최대 20개까지 등록할 수 있어요.",
     "jimaku-unavailable": "Jimaku에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.",
     "jimaku-invalid-response": "Jimaku 응답을 읽지 못했어요. 잠시 후 다시 시도해 주세요.",
     "jimaku-search-expired": "검색 결과가 만료됐어요. 다시 찾아 주세요.",

@@ -4,7 +4,8 @@ import { directVideoUrl, selectPlaybackStream } from '../client/playback-streams
 
 const url = 'https://example.org/video.m3u8';
 const quote = (value: string) => `%${Buffer.byteLength(value)}%${value}`;
-const separate = `edl://!delay_open,media_type=video;${quote(url)};!new_stream;!delay_open,media_type=audio;https://example.org/audio.m3u8`;
+const splitHls = `edl://!delay_open,media_type=video;${quote(url)};!new_stream;!delay_open,media_type=audio;https://example.org/audio.m3u8`;
+const separate = splitHls.replace('media_type=video', 'media_type=video,codec=unsupported');
 const code = (expected: string) => (error: any) => error.error === expected;
 
 test('default chooses first playable stream and keeps original IDs and metadata', () => {
@@ -64,4 +65,16 @@ test('empty extraction and entirely unplayable results have distinct source erro
   assert.throws(() => selectPlaybackStream([]), code('source-no-videos'));
   assert.throws(() => selectPlaybackStream([{ url: separate }, { url: 'http://example.org/video.mp4' }]), code('source-no-playable-video'));
   for (const value of ['https://', 'https://user:pass@example.org/video.mp4', 'file:///video.mp4']) assert.equal(directVideoUrl(value), undefined);
+});
+
+test('keeps split HLS and timed fragmented MP4 timelines intact', () => {
+  const hls = selectPlaybackStream([{url: splitHls}]).item.edl;
+  assert.equal(hls?.kind, 'hls');
+  assert.deepEqual(hls.streams.map(s => s.type), ['video','audio']);
+  const raw = 'edl://https://example.org/a.mp4,1,4;https://example.org/b.mp4,0,3';
+  const clips = selectPlaybackStream([{url:raw}]).item.edl;
+  assert.deepEqual(clips?.streams[0].segments.map(s => [s.start,s.length]), [[1,4],[0,3]]);
+  assert.throws(() => selectPlaybackStream([{url:raw, headers:{Cookie:'synthetic'}}]), code('source-no-playable-video'));
+  assert.equal(selectPlaybackStream([{url, audios:[{file:'https://example.org/audio.m3u8',label:'English'}]}]).item.edl?.streams[1].label,'English');
+  assert.throws(() => selectPlaybackStream([{url, audios:[{file:'data:audio/synthetic',label:'unsupported'}]}]),code('source-no-playable-video'));
 });

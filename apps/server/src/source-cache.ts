@@ -80,6 +80,10 @@ export class SourceReadCache {
       }).finally(()=>{if(this.flights.get(identity)===pending)this.flights.delete(identity);});
       this.flights.set(identity,pending);return pending;
     };
+    if(!policy.force && usable && policy.background===false && policy.fallback!==false && cached!.retry>this.clock()) {
+      this.stats?.cache(source,operation,'stale');
+      return cached!.value;
+    }
     if(!policy.force && usable && policy.background!==false){
       this.stats?.cache(source,operation,'stale');
       if(cached!.retry<=this.clock())void refresh(true).catch(()=>{});

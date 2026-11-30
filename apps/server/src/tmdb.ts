@@ -1,3 +1,5 @@
+import { tmdbPeople, tmdbPersonWorks } from './metadata/tmdb-people.js';
+import { trailerCandidates } from './metadata/tmdb-trailers.js';
 import { TmdbScheduler, type TmdbPriority, type TmdbWork } from './tmdb-scheduler.js';
 import { parseSeasonInfo } from './season-info.js';
 import { parseSeason } from '@moa/subtitles-ko';
@@ -27,7 +29,7 @@ interface CardInfo {
   adult?: boolean; genreIds?: number[]; rating?: number; certification?: string; overview?: string; animation: boolean; originCountries?: string[]; runtime?: number;
   seasons?: Record<string, { poster?: string; year?: number; episodes?: number }>;
 }
-interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; similar: MetadataCandidate[] }
+interface DetailInfo { tagline?: string; people: Person[]; trailer?: string; trailers?: string[]; trailerCheckedAt?: number; similar: MetadataCandidate[] }
 interface EpisodeInfo { number: number; name?: string; overview?: string; still?: string; airDate?: string; runtime?: number }
 interface Target { text: string; season?: number }
 
@@ -93,6 +95,109 @@ export function scoreResult(result: SearchResult, targets: Target[], expected: {
 
 /** Keeps a small number of TMDB requests in flight and retries rate limits. */
 export class Tmdb {
+  readonly providerId = 'tmdb';
+  get configurationRevision() { return this.revision; }
+  /** Read only existing accepted matches. Never run title matching on behalf of a plugin. */
+  linkedTitle(mediaId: string): import('@moa/shared').LinkedPluginTitle | null {
+    const row = this.db.get("SELECT m.title,l.kind,l.tmdb_id FROM media m JOIN tmdb_links l ON l.media_id=m.id WHERE m.id=? AND l.status IN ('auto','manual')", mediaId);
+    if (!row || !['movie','tv'].includes(row.kind) || !Number.isSafeInteger(row.tmdb_id) || row.tmdb_id <= 0) return null;
+    return {mediaId,provider:this.providerId,kind:row.kind,id:String(row.tmdb_id),name:row.title,scope:row.kind === 'tv' ? 'series' : 'movie'};
+  }
+  async reviewItems(title: import('@moa/shared').LinkedPluginTitle): Promise<import('@moa/shared').ReviewItem[]> {
+    if (!this.enabled || title.provider !== 'tmdb' || !['movie','tv'].includes(title.kind) || !/^[1-9][0-9]{0,14}$/.test(title.id)) throw new Error('invalid-review-title');
+    let data = await this.get(`/${title.kind}/${title.id}/reviews`, {language:'ko-KR',page:'1'});
+    if (Array.isArray(data?.results) && !data.results.length) data = await this.get(`/${title.kind}/${title.id}/reviews`, {language:'en-US',page:'1'});
+    if (!Array.isArray(data?.results)) throw new Error('invalid-reviews');
+    return data.results.slice(0,8).flatMap((r:any) => {
+      if (typeof r.url !== 'string' || !/^https:\/\/(?:www\.)?themoviedb\.org\/review\/[a-zA-Z0-9]+$/.test(r.url) || typeof r.content !== 'string') return [];
+      return [{title:'사용자 리뷰',excerpt:r.content.slice(0,600),author:typeof r.author==='string'?r.author.slice(0,100):'',date:typeof r.created_at==='string'?r.created_at.slice(0,40):'',url:r.url,kind:'review' as const,language:'unknown' as const}];
+    });
+  }
+  async peopleCredits(title: import('@moa/shared').LinkedPluginTitle) {
+    if (!this.enabled) throw new ApiFailure(503, 'metadata-unconfigured');
+    if (title.provider !== this.providerId || !['movie','tv'].includes(title.kind) || !/^[1-9][0-9]{0,14}$/.test(title.id)) throw new ApiFailure(400, 'invalid-metadata-identity');
+    const data = await this.get(`/${title.kind}/${title.id}/${title.kind === 'tv' ? 'aggregate_credits' : 'credits'}`, {language:'ko-KR'});
+    return tmdbPeople(data, title.kind);
+  }
+  async titleDetails(title: import('@moa/shared').LinkedPluginTitle): Promise<import('@moa/shared').TitleMetadata> {
+    if (!this.enabled) throw new ApiFailure(503, 'metadata-unconfigured');
+    if (title.provider !== this.providerId || !['movie','tv'].includes(title.kind) || !/^[1-9][0-9]{0,14}$/.test(title.id)) throw new ApiFailure(400, 'invalid-metadata-identity');
+    const card = await this.title(title.kind, Number(title.id));
+    if (!card || typeof card.title !== 'string' || !card.title.trim()) throw new Error('invalid-metadata-details');
+    const text = (value: unknown, limit: number) => typeof value === 'string' ? value.slice(0, limit) : undefined;
+    const image = (value: unknown) => typeof value === 'string' && /^https:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|original)\/[a-zA-Z0-9_-]+\.(?:jpg|png|webp)$/.test(value) ? value : undefined;
+    return {
+      title: card.title.slice(0, 300), originalTitle: text(card.originalTitle, 300), overview: text(card.overview, 4000),
+      genres: Array.isArray(card.genres) ? card.genres.filter((value: unknown) => typeof value === 'string').slice(0,16).map((value: string) => value.slice(0,80)) : [],
+      year: typeof card.year === 'number' && Number.isInteger(card.year) && card.year > 0 && card.year < 10000 ? card.year : undefined,
+      runtime: typeof card.runtime === 'number' && Number.isFinite(card.runtime) && card.runtime > 0 && card.runtime <= 1440 ? card.runtime : undefined,
+      rating: typeof card.rating === 'number' && Number.isFinite(card.rating) && card.rating >= 0 && card.rating <= 10 ? card.rating : undefined,
+      certification: text(card.certification, 40), poster: image(card.poster), backdrop: image(card.backdrop),
+    };
+  }
+  async personWorks(id: string) {
+    if (!this.enabled) throw new ApiFailure(503, 'metadata-unconfigured');
+    if (!/^[1-9][0-9]{0,14}$/.test(id)) throw new ApiFailure(400, 'invalid-metadata-identity');
+    return tmdbPersonWorks(await this.get(`/person/${id}/combined_credits`, {language:'ko-KR'}));
+  }
+  /** Fixed first-page discovery; reuse credential storage, request limits and shutdown signal. */
+  async trending(query: import('@moa/shared').TrendingQuery): Promise<import('@moa/shared').DiscoveryItem[]> {
+    if (!['movie', 'tv'].includes(query.kind) || !['day', 'week'].includes(query.window)) throw new ApiFailure(400, 'invalid-discovery-query');
+    if (!this.enabled) throw new ApiFailure(503, 'metadata-unconfigured');
+    const data = await this.get(`/trending/${query.kind}/${query.window}`, { language: 'ko-KR' });
+    if (!data || !Array.isArray(data.results)) throw new Error('invalid-trending-response');
+    const seen = new Set<number>();
+    return data.results.slice(0, 20).flatMap((row: any) => {
+      if (!row || !Number.isSafeInteger(row.id) || row.id <= 0 || row.adult !== false || seen.has(row.id) || row.media_type && row.media_type !== query.kind) return [];
+      const title = query.kind === 'movie' ? row.title : row.name;
+      if (typeof title !== 'string' || !title.trim()) return [];
+      seen.add(row.id);
+      const original = query.kind === 'movie' ? row.original_title : row.original_name;
+      const date = query.kind === 'movie' ? row.release_date : row.first_air_date;
+      const year = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? Number(date.slice(0, 4)) : undefined;
+      const poster = typeof row.poster_path === 'string' && /^\/[a-zA-Z0-9_-]+\.(?:jpg|png|webp)$/.test(row.poster_path) ? `https://image.tmdb.org/t/p/w342${row.poster_path}` : undefined;
+      return [{ provider: this.providerId, kind: query.kind, id: String(row.id), title: title.slice(0, 300),
+        ...(typeof original === 'string' ? { originalTitle: original.slice(0, 300) } : {}),
+        ...(year ? { year } : {}), ...(poster ? { poster } : {}),
+        ...(typeof row.overview === 'string' ? { overview: row.overview.slice(0, 2000) } : {}) }];
+    });
+  }
+
+  async upcoming(kind:'movie'|'tv',id:number):Promise<Array<Omit<import('@moa/shared').WatchlistNewsEvent,'mediaId'|'title'>>>{
+    if(!this.enabled||!['movie','tv'].includes(kind)||!Number.isSafeInteger(id)||id<1)throw new Error('invalid-upcoming');
+    const data=kind==='movie' ? await this.movieReleaseDates(id) : await this.get(`/tv/${id}`,{language:'ko-KR'});
+    const validDate=(d:unknown):d is string=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d;
+    if(kind==='movie'){
+      if(!Array.isArray(data?.results))throw new Error('invalid-upcoming');
+      const kr=data.results.find((r:any)=>r.iso_3166_1==='KR');
+      const dates=new Set<string>();for(const r of Array.isArray(kr?.release_dates)?kr.release_dates:[]){const date=typeof r.release_date==='string'?r.release_date.slice(0,10):'';if([2,3].includes(r.type)&&validDate(date))dates.add(date);}
+      return [...dates].sort().map(date=>({date,kind:'release' as const,detail:'한국 극장 개봉 · 재개봉 포함'}));
+    }
+    if(!data||data.id!==id)throw new Error('invalid-upcoming');
+    const e=data.next_episode_to_air;
+    if(!e||!validDate(e.air_date)||!Number.isSafeInteger(e.season_number)||e.season_number<0||!Number.isSafeInteger(e.episode_number)||e.episode_number<1)return [];
+    return [{date:e.air_date,kind:'episode',detail:`시즌 ${e.season_number} · ${e.episode_number}화 · 원방영일 기준`}];
+  }
+
+  async movieSchedule(date:string):Promise<{items:import('@moa/shared').ScheduleItem[];truncated:boolean}>{
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!this.enabled)throw new Error('invalid-schedule');
+    const data=await this.get('/discover/movie',{language:'ko-KR',region:'KR','release_date.gte':date,'release_date.lte':date,with_release_type:'2|3',include_adult:'false',sort_by:'popularity.desc',page:'1'});
+    if(!Array.isArray(data?.results))throw new Error('invalid-schedule');
+    const seen=new Set<number>();
+    const candidates=data.results.filter((x:any)=>x&&Number.isSafeInteger(x.id)&&x.id>0&&x.adult===false&&typeof x.title==='string'&&!seen.has(x.id)&&seen.add(x.id)).slice(0,12);
+    const rows=await Promise.allSettled(candidates.map(async(x:any)=>{
+      const releases=await this.movieReleaseDates(x.id);
+      if(!Array.isArray(releases?.results))throw new Error('invalid-release-dates');
+      const kr=releases.results.find((r:any)=>r.iso_3166_1==='KR');
+      const dates=Array.isArray(kr?.release_dates)?kr.release_dates:[];
+      if(!dates.some((r:any)=>[2,3].includes(r.type)&&typeof r.release_date==='string'&&r.release_date.slice(0,10)===date))return null;
+      return {id:String(x.id),title:x.title.slice(0,200),date,time:null,detail:'한국 극장 개봉 · 재개봉 포함'};
+    }));
+    const items:import('@moa/shared').ScheduleItem[]=rows.flatMap(r=>r.status==='fulfilled'&&r.value?[r.value]:[]);
+    if(candidates.length&&rows.every(r=>r.status==='rejected'))throw new Error('release-dates-unavailable');
+    return {items,truncated:data.total_pages>1||data.results.length>12||rows.some(r=>r.status==='rejected')};
+  }
+
   get enabled() { return Boolean(this.token || this.key); }
   private environment: { token?: string; key?: string } = {};
   private reload() {
@@ -113,7 +218,7 @@ export class Tmdb {
     this.scheduler = new TmdbScheduler();
     this.revision++;
     this.inflight.clear();
-    this.seasonRequests.clear();
+    this.seasonRequests.clear(); this.releaseCache.clear(); this.trailerRequests.clear();
     return this.status();
   }
   private token?: string;
@@ -121,6 +226,17 @@ export class Tmdb {
   private scheduler = new TmdbScheduler();
   private revision = 0;
   private inflight = new Map<string, { promise: Promise<void>; context: TmdbWork }>();
+  private trailerRequests = new Map<string,Promise<void>>();
+  private releaseCache = new Map<number,{expires:number; value:Promise<any>}>();
+  private movieReleaseDates(id:number) {
+    const cached = this.releaseCache.get(id);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    const entry = {expires:Date.now()+30*60_000,value:this.get(`/movie/${id}/release_dates`,{})};
+    this.releaseCache.set(id,entry);
+    if (this.releaseCache.size>64) this.releaseCache.delete(this.releaseCache.keys().next().value!);
+    entry.value.catch(()=>{if(this.releaseCache.get(id)===entry) this.releaseCache.delete(id);});
+    return entry.value;
+  }
   private seasonRequests = new Map<string, { promise: Promise<void>; context: TmdbWork }>();
   private abort = new AbortController();
   constructor(private db: Store, private log: (value: Record<string, unknown>) => void, options: { token?: string; key?: string; fetch?: typeof fetch } = { token: process.env.MOA_TMDB_TOKEN, key: process.env.MOA_TMDB_API_KEY }) {
@@ -160,14 +276,16 @@ export class Tmdb {
     return budgetMs > 0 ? Promise.race([work, sleep(budgetMs)]) : Promise.resolve();
   }
   /** Detail pages also need the episode lists of the linked seasons. */
-  async ensureDetail(id: string, budgetMs: number) {
+  async ensureDetail(id: string, budgetMs: number, includeTrailers = false) {
     if (!this.enabled) return;
     const work = (async () => {
       const context = this.work();
       await this.link(id, context);
       if (!this.current(context)) return;
-      const link = this.db.get("SELECT * FROM tmdb_links WHERE media_id=? AND status IN ('auto','manual') AND kind='tv'", id);
+      const link = this.db.get("SELECT * FROM tmdb_links WHERE media_id=? AND status IN ('auto','manual')", id);
       if (!link) return;
+      if (includeTrailers) await this.ensureTrailers(link.kind,link.tmdb_id).catch(()=>{});
+      if (link.kind !== 'tv' || !this.current(context)) return;
       const remote = Boolean(this.db.get('SELECT 1 FROM source_media WHERE media_id=?', id));
       const seasons = remote && link.season != null ? [link.season] : this.db.all('SELECT DISTINCT season FROM episodes WHERE media_id=?', id).map(r => r.season as number);
       await Promise.allSettled([...new Set(seasons.length ? seasons : [1])].slice(0, 6).map(n => this.season(link.tmdb_id, n, context)));
@@ -232,9 +350,32 @@ export class Tmdb {
     this.db.run("INSERT OR REPLACE INTO tmdb_links(media_id,kind,tmdb_id,season,status,score,checked_at) VALUES(?,?,?,?,'auto',?,?)", id, kind, best.result.id, season, Math.round(best.score), Date.now());
     this.db.run('INSERT OR REPLACE INTO tmdb_match_versions VALUES(?,?)', id, MATCH_VERSION);
   }
+  /** Upgrade legacy single-video caches only on detail access; no catalog-wide refresh. */
+  private ensureTrailers(kind: MetadataKind, id: number): Promise<void> {
+    const key = `${kind}:${id}`, running = this.trailerRequests.get(key);
+    if (running) return running;
+    const row = this.db.get('SELECT detail FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,id);
+    if (!row) return Promise.resolve();
+    const extra: DetailInfo = JSON.parse(row.detail);
+    if (Array.isArray(extra.trailers) || (extra.trailerCheckedAt ?? 0) > Date.now() - 5*60_000) return Promise.resolve();
+    // A failed refresh keeps the old trailer and backs off, including after restart.
+    this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...extra,trailerCheckedAt:Date.now()}),kind,id);
+    const revision = this.revision;
+    const work = (async () => {
+      const data = await this.get(`/${kind}/${id}/videos`,{language:'ko-KR',include_video_language:'ko,en,ja,null'});
+      if (this.revision !== revision || this.abort.signal.aborted || !Array.isArray(data?.results)) return;
+      const current = this.db.get('SELECT detail FROM tmdb_titles WHERE kind=? AND tmdb_id=?',kind,id);
+      if (!current) return;
+      const fresh: DetailInfo = JSON.parse(current.detail);
+      if (Array.isArray(fresh.trailers)) return; // a concurrent title refresh already supplied newer metadata
+      const trailers = trailerCandidates(data.results);
+      this.db.run('UPDATE tmdb_titles SET detail=? WHERE kind=? AND tmdb_id=?',JSON.stringify({...fresh,trailer:trailers[0],trailers}),kind,id);
+    })().finally(() => { if (this.trailerRequests.get(key) === work) this.trailerRequests.delete(key); });
+    this.trailerRequests.set(key,work); return work;
+  }
   private async title(kind: MetadataKind, tmdbId: number, context = this.work()): Promise<CardInfo | null> {
     const append = kind === 'tv' ? 'aggregate_credits,images,videos,recommendations,content_ratings' : 'credits,images,videos,recommendations,release_dates';
-    const d = await this.get(`/${kind}/${tmdbId}`, { language: 'ko-KR', append_to_response: append, include_image_language: 'ko,en,null', include_video_language: 'ko,en' }, context);
+    const d = await this.get(`/${kind}/${tmdbId}`, { language: 'ko-KR', append_to_response: append, include_image_language: 'ko,en,null', include_video_language: 'ko,en,ja,null' }, context);
     if (!this.current(context)) throw new Error('tmdb-closed');
     if (!d) return null;
     const logos: any[] = d.images?.logos || [];
@@ -258,11 +399,10 @@ export class Tmdb {
       runtime: d.runtime || undefined, ...(kind === 'tv' ? { seasons } : {}),
     };
     const cast: any[] = (kind === 'tv' ? d.aggregate_credits?.cast : d.credits?.cast) || [];
-    const videos: any[] = (d.videos?.results || []).filter((v: any) => v.site === 'YouTube' && ['Trailer', 'Teaser'].includes(v.type));
-    videos.sort((a, b) => Number(b.iso_639_1 === 'ko') - Number(a.iso_639_1 === 'ko') || Number(b.type === 'Trailer') - Number(a.type === 'Trailer') || Number(b.official) - Number(a.official));
+    const trailers = trailerCandidates(d.videos?.results);
     const detail: DetailInfo = {
-      tagline: d.tagline || undefined, trailer: videos[0]?.key,
-      people: cast.slice(0, 16).map(p => ({ name: p.name, role: (p.roles?.[0]?.character || p.character || '').replace(/\s*\((?:voice|목소리)\)\s*$/i, '') || undefined, photo: img('w185', p.profile_path) })),
+      tagline: d.tagline || undefined, trailer: trailers[0], trailers,
+      people: cast.slice(0, 16).map(p => ({ ...(Number.isSafeInteger(p.id) && p.id>0 ? { identity: {provider:'tmdb',id:String(p.id)} } : {}), name: p.name, role: (p.roles?.[0]?.character || p.character || '').replace(/\s*\((?:voice|목소리)\)\s*$/i, '') || undefined, photo: img('w185', p.profile_path) })),
       similar: (d.recommendations?.results || []).filter((r: any) => r.poster_path).slice(0, 18).map((r: any) => candidate(r, kind)),
     };
     this.db.run('INSERT OR REPLACE INTO tmdb_titles VALUES(?,?,?,?,?)', kind, tmdbId, JSON.stringify(card), JSON.stringify(detail), Date.now());
@@ -346,7 +486,7 @@ export class Tmdb {
 function candidate(r: SearchResult, fallback: MetadataKind): MetadataCandidate {
   const kind = (r.media_type === 'movie' || r.media_type === 'tv' ? r.media_type : fallback) as MetadataKind;
   const title = r.name || r.title || '', original = r.original_name || r.original_title;
-  return { kind, id: r.id, title, ...(original && original !== title ? { originalTitle: original } : {}), year: yearOf(r.first_air_date || r.release_date), poster: img('w342', r.poster_path), ...(r.overview ? { overview: r.overview.slice(0, 300) } : {}) };
+  return { kind, id: r.id, title, genreIds: r.genre_ids, ...(original && original !== title ? { originalTitle: original } : {}), year: yearOf(r.first_air_date || r.release_date), poster: img('w342', r.poster_path), ...(r.overview ? { overview: r.overview.slice(0, 300) } : {}) };
 }
 
 /* ---------- Read side: used by the catalog for every card and detail ---------- */
@@ -428,7 +568,7 @@ export function overlayDetail(db: Store, detail: MediaDetail, local: boolean, en
     ...(extra.tagline ? { tagline: extra.tagline } : {}),
     ...(detail.type === 'movie' && !detail.runtime && info.runtime ? { runtime: info.runtime * 60 } : {}),
     ...(extra.people.length ? { people: extra.people, cast: extra.people.map(p => p.name) } : {}),
-    ...(extra.trailer ? { trailer: extra.trailer } : {}),
+    ...(Array.isArray(extra.trailers) ? {trailers:extra.trailers,trailer:extra.trailers[0]} : extra.trailer ? {trailer:extra.trailer,trailers:[extra.trailer]} : {}),
     ...(extra.similar.length ? { similar: extra.similar } : {}),
   };
 }

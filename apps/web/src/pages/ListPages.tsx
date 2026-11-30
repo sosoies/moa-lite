@@ -1,3 +1,4 @@
+import {useWatchlistRefresh} from '../api/watchlist-refresh';
 import type { HistoryEntry, Settings } from '@moa/shared';
 import { GroupedSearch } from '../components/GroupedFeed';
 import { hasLoginGate } from "../lib/api";
@@ -68,6 +69,7 @@ export function MyListPage() {
     setParams(next, { replace: true });
   };
   const list = useWatchlist(sort);
+  useWatchlistRefresh(Boolean(list.data?.length));
   const navigate = useNavigate();
   return (
     <div className="page-pad" data-watchlist-ready={Boolean(list.data && !list.isFetching)}>

@@ -13,11 +13,16 @@ body.watch-pip { margin: 0; overflow: hidden; background: #000; }
   touch-action: manipulation;
 }
 .player.is-idle { cursor: none; }
-.player-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; transition: transform .25s var(--ease); }
+.player-anime4k { z-index: 0; pointer-events: none; transform: scale(var(--player-fill-scale,1)); }
+.end-recommendation { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; }
+.end-recommendation button { color: inherit; padding: 8px 12px; background: #ffffff18; border-radius: var(--radius-s); }
+.sub-style-custom { margin: 0; border: 0; padding: 0; min-width: 0; }
+.player-video, .player-anime4k { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; transition: transform .25s var(--ease); }
 .player.cue-custom .player-video { font-size: var(--subtitle-font-size, 16px); }
-@font-face { font-family: "Noto Sans CJK JP"; src: url('../assets/fonts/NotoSansCJKjp-Regular.woff2') format('woff2'); font-style: normal; font-weight: 400; font-display: swap; }
+@font-face { font-family: "Noto Sans CJK JP"; src: url('/fonts/NotoSansCJKjp-Regular.woff2') format('woff2'); font-style: normal; font-weight: 400; font-display: swap; }
+.player-video::cue { font-family: "Pretendard Variable", Pretendard, "Noto Sans CJK JP", sans-serif; }
 .player.cue-custom .player-video::cue { font-size: var(--subtitle-font-size, 16px); }
-.subtitle-overlay { position: absolute; z-index: 2; overflow: hidden; pointer-events: none; font: 600 var(--subtitle-font-size, 16px)/1.35 "Pretendard Variable", Pretendard, sans-serif; color: #fff; }
+.subtitle-overlay { position: absolute; z-index: 2; overflow: hidden; pointer-events: none; font: 600 var(--subtitle-font-size, 16px)/1.35 "Pretendard Variable", Pretendard, "Noto Sans CJK JP", sans-serif; color: #fff; }
 .subtitle-cue { position: absolute; white-space: pre-wrap; overflow-wrap: break-word; unicode-bidi: plaintext; }
 .subtitle-cue > span { padding: .12em .3em; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 .subtitle-overlay[data-background=none] .subtitle-cue > span { text-shadow: 0 1px 3px #000; }

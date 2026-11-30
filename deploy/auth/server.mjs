@@ -38,7 +38,7 @@ export function createAuthServer({ credentials, database, origin, allowedOrigins
   const needsSetup = () => !database.prepare('SELECT 1 FROM accounts LIMIT 1').get();
   const accounts = accountsService(database, publicUrl.origin, now);
   database.prepare('DELETE FROM sessions WHERE expires <= ?').run(now());
-  const findSession = database.prepare(`SELECT s.*,a.id,a.username,a.role,a.salt,a.hash,a.session_days FROM sessions s JOIN accounts a ON a.id=s.account_id
+  const findSession = database.prepare(`SELECT s.*,a.id,a.username,a.role,a.salt,a.hash,a.permissions,a.session_days FROM sessions s JOIN accounts a ON a.id=s.account_id
     WHERE token_hash=? AND expires>? AND a.disabled=0`);
   const rates = new Map();
   let verifying = 0;

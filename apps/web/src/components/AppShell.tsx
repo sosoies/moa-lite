@@ -1,3 +1,4 @@
+import {PluginScripts,PluginShortcuts} from '../features/plugins/PluginSlots';
 import { useNavigation, tabPath } from "../lib/navigation";
 import { hasLoginGate } from "../lib/api";
 import { Info, Bookmark, FolderOpen, History, House, LogOut, Search, Settings, UserRound, Users, UsersRound, X } from "lucide-react";
@@ -109,6 +110,7 @@ function ProfileMenu({ profile }: { profile?: Profile }) {
         <div className="menu" role="menu">
           <div className="menu-head"><Avatar profile={profile} size={36} /><b>{profile?.name}</b></div>
           {item("/history", <History size={18} />, "시청 기록")}
+          <PluginShortcuts onSelect={()=>setOpen(false)} />
           {admin && item("/sources", <FolderOpen size={18} />, "영상 소스")}
           {admin && import.meta.env.VITE_MOA_LITE !== "1" && item("/library", <FolderOpen size={18} />, "라이브러리 관리")}
           {admin && hasLoginGate && item("/accounts", <Users size={18} />, "계정과 초대")}
@@ -162,6 +164,7 @@ export function AppShell() {
       </header>
 
       <main className="page">
+        <PluginScripts />
         <Outlet />
       </main>
 

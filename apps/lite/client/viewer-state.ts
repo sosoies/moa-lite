@@ -59,8 +59,10 @@ export function saveSubtitleChoice(db: Store, profile: string, episodeId: string
   if (typeof choice !== 'string' || !/^(?:off|(?:extension|upload|online|translation):[a-f0-9]{64})$/.test(choice))
     throw new ApiFailure(400, 'invalid-subtitle-choice');
   const previous = db.get('SELECT choice,updated_at FROM subtitle_choices WHERE profile_id=? AND episode_id=?', profile, episodeId);
-  if (previous && migrate) return;
+  const reset = Number(db.settings(profile).subtitleMemoryClearedAt);
+  const cleared = Number.isSafeInteger(reset) && reset > 0 ? Math.min(Date.now(),reset) : 0;
+  if (migrate && (previous || cleared)) return;
   // Legacy preferences have no timestamp. A preference deliberately selected on another device wins.
-  const timestamp = migrate ? new Date(0).toISOString() : new Date(Math.max(Date.now(), previous ? Date.parse(previous.updated_at) + 1 : 0)).toISOString();
+  const timestamp = migrate ? new Date(0).toISOString() : new Date(Math.max(Date.now(), cleared+1, previous ? Date.parse(previous.updated_at) + 1 : 0)).toISOString();
   db.run('INSERT OR REPLACE INTO subtitle_choices VALUES(?,?,?,?)', profile, episodeId, choice, timestamp);
 }

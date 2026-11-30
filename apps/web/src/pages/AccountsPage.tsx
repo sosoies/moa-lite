@@ -3,12 +3,13 @@ import { Check, ChevronRight, Copy, KeyRound, Link2, Plus, Share2, ShieldCheck, 
 import { Link } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AccountSummary, Invite } from "@moa/shared";
+import { ACCOUNT_PERMISSIONS, type AccountPermission, type AccountSummary, type Invite } from "@moa/shared";
 import { useMe } from "../api/queries";
 import { Button, EmptyState, IconButton, Skeleton } from "../components/ui";
 import { ApiError, api, authApi, finishLogout } from "../lib/api";
 import { cx } from "../lib/format";
 
+const PERMISSION_LABELS: Record<AccountPermission, string> = { "video.watch": "영상 보기", "subtitles.add": "자막 추가", "subtitles.translate": "자막 번역" };
 const INVITES = ["auth-invites"] as const;
 const ACCOUNTS = ["auth-accounts"] as const;
 
@@ -153,7 +154,8 @@ function AccountRow({ account, me }: { account: AccountSummary; me: string }) {
     <button className="account-main" aria-expanded={open} onClick={() => setOpen(v => !v)}>
       <span className="account-icon" aria-hidden="true">{account.role === "admin" ? <ShieldCheck size={20} /> : <UserRound size={20} />}</span>
       <span className="account-name"><b>{account.username}{self && <small> · 나</small>}</b><small>{[ago(account.lastLoginAt), account.inviteLabel && `초대: ${account.inviteLabel}`].filter(Boolean).join(" · ")}</small></span>
-      {account.disabled ? <span className="status-pill">사용 중지</span> : account.role === "admin" && <span className="status-pill is-ok">관리자</span>}
+      <span className="account-badges">{account.disabled ? <span className="status-pill">사용 중지</span> : account.role === "admin" && <span className="status-pill is-ok">관리자</span>}
+        {account.role === "member" && <span className="account-permissions-trigger">권한<ChevronRight size={16}/></span>}</span>
     </button>
     {open && <div className="account-actions">
       {temp ? <div className="temp-password">
@@ -168,6 +170,15 @@ function AccountRow({ account, me }: { account: AccountSummary; me: string }) {
           ? <span className="account-confirm">프로필과 시청 기록도 모두 지워져요. <Button variant="ghost" className="btn-danger" disabled={remove.isPending} onClick={() => remove.mutate()}>삭제</Button><Button variant="ghost" onClick={() => setConfirm(false)}>취소</Button></span>
           : <Button variant="ghost" className="btn-danger" icon={<Trash2 size={16} />} onClick={() => setConfirm(true)}>계정 삭제</Button>)}
       </>}
+      {!temp && account.role === "member" && <fieldset className="account-permissions"><legend>권한</legend>
+        {ACCOUNT_PERMISSIONS.map(permission => {
+          const allowed = account.permissions ?? [...ACCOUNT_PERMISSIONS];
+          return <label key={permission}><input type="checkbox" checked={allowed.includes(permission)} disabled={patch.isPending}
+            onChange={event => patch.mutate({ permissions: event.target.checked ? [...allowed, permission] : allowed.filter(value => value !== permission) })} />
+            {PERMISSION_LABELS[permission]}
+          </label>;
+        })}
+      </fieldset>}
       {error && <p className="settings-error" role="alert">{errorText(error)}</p>}
     </div>}
   </li>;

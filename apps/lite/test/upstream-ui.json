@@ -1,17 +1,18 @@
 {
   "ref": "f31084a21bb16cbbf165a31e43d1a2f397105994",
-  "normalization": "Omit optional Noto Sans CJK JP font family; no extra font asset in Lite.",
+  "normalization": "Player CSS includes the lazy Noto Sans CJK JP fallback, Anime4K video-layer sizing, device ASS controls and end recommendations.",
   "styles": {
     "apps/web/src/styles/components.css": "cd4b14f1b85c0af6b383d655fb582c6b7bab5a0d5372f1ecd66d7f1cb1502d37",
     "apps/web/src/styles/pages.css": "3445f7706b051347defbebc02186eb8fda7fd198cd1b3cf348c0dd2ee8c74ef6",
-    "apps/web/src/styles/player.css": "d7241c50bfee7e5e3e1108cd6bee348b895d2526f9af014fe6ef86cc1f7e6be5"
+    "apps/web/src/styles/player.css": "31e306970837da2b090a60b1d7bf92e66350e3c8342d88bb373520f95c8634fa"
   },
   "adaptations": {
     "f8c71b96d1bc691752fc1c408801b34dc9256289": "components.css allows short-screen sheets to scroll. player.css adapts compact speed labels and horizontally scrollable long quality lists to the Lite flex controls.",
-    "a55ba21": "TitlePage.tsx ports saved-group state, retry feedback, source detail refresh, season selection and expandable synopsis to Lite. The approved styles cover continue actions, episode refresh and synopsis controls, tab reordering the muted mobile player control and optional seek preview. AccountsPage.tsx connects the per-account login devices and session-ending actions."
+    "a55ba21": "TitlePage.tsx ports saved-group state, retry feedback, source detail refresh, season selection and expandable synopsis to Lite. The approved styles cover continue actions, episode refresh and synopsis controls, tab reordering the muted mobile player control and optional seek preview. AccountsPage.tsx connects the per-account login devices and session-ending actions. The title page mounts enabled detail plugins, reviews and credits and cycles through trailer candidates. Profile selection and editing integrate the session-bound Lite PIN. Account management exposes the three member permissions."
   },
   "pages": {
-    "apps/web/src/pages/TitlePage.tsx": "a60cc180c8c4fab0e7dcf03047fea17e385f30ea2fe6d48ac7b86074d9e98eb5",
-    "apps/web/src/pages/AccountsPage.tsx": "f973d97e98fc6e5ab77235bac4a91ff08228b6dd524c21cae4ca441926af0fcd"
+    "apps/web/src/pages/TitlePage.tsx": "63952837d7376e074aa942877ae886586ba53772edbb455d41b88fec42278953",
+    "apps/web/src/pages/AccountsPage.tsx": "f29e870d92b92d9018754f42cdf394ec6a2637abc441ce4f5f29b7b73cae0a2b",
+    "apps/web/src/pages/ProfilesPage.tsx": "5e7df28b81665b00396e2614469a488a1fbc9093e8364fddfb3720819aabdb1f"
   }
 }

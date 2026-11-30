@@ -1,11 +1,17 @@
+import {readShared, saveShared, runtimePreferences} from './source-preferences.js';
+import { CatalogProviderBroker, catalogKeyView, changeCatalogKey } from './catalog-keys.js';
+import { recommendationFeedback } from './recommendation-feedback.js';
+import {pluginRoute} from './plugins.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash } from 'node:crypto';
 import { RedisDocuments, MemoryDocuments, updateDocument, type DocumentStore } from './documents.js';
 import { authenticate, handleAuth, AuthCache, sessionToken } from './auth.js';
 import { decrypt, encrypt } from './secrets.js';
+import { profilePins } from './profile-pins.js';
 import { synchronize } from './sync.js';
 import { sourceHttp } from './network.js';
-import { Gemini, MODEL, validModel, validGeminiKey } from '../../../apps/server/src/translation/gemini.js';
+import { TranslationClient } from '../../server/src/translation/client.js';
+import { readTranslation, storeTranslation, translationView, patchTranslation, endpointId, keyId } from './translation-settings.js';
 import { convertSubtitle } from '@moa/subtitles-ko';
 import { searchOnlineSubtitles } from './subtitles.js';
 import { parseRepository } from '@moa/extensions';
@@ -35,9 +41,8 @@ async function body(req: IncomingMessage) {
   return Buffer.concat(chunks);
 }
 const safeTmdb = (value: any) => ({ configured: !!(value.token || value.apiKey), source: value.token || value.apiKey ? 'database' : 'none', credentialType: value.token ? 'token' : value.apiKey ? 'apiKey' : null, hasSavedCredential: !!(value.token || value.apiKey), ...(value.revision ? { revision: value.revision } : {}) });
-const defaultTranslation = { enabled: true, model: MODEL, batchSize: 120, requestIntervalMs: 1000, retryCount: 2, apiKeys: [] as string[] };
-function translationView(value: any) { const { apiKeys, ...rest } = { ...defaultTranslation, ...value }; return { ...rest, configured: apiKeys.length > 0, keys: apiKeys.map((key: string, index: number) => ({ id: createHash('sha256').update(key).digest('hex').slice(0, 16), label: `키 ${index + 1} · …${key.slice(-4)}` })) }; }
-export function createLiteApplication(options: { store?: DocumentStore; secret?: string; setupCode?: string; origin?: string; dev?: boolean; transport?: typeof sourceHttp; tmdbFetch?: typeof fetch; translationFetch?: typeof fetch } = {}) {
+export function createLiteApplication(options: { store?: DocumentStore; secret?: string; setupCode?: string; origin?: string; dev?: boolean; transport?: typeof sourceHttp; catalogFetch?: typeof fetch; tmdbFetch?: typeof fetch; translationFetch?: typeof fetch } = {}) {
+  const providerBroker = new CatalogProviderBroker(options.catalogFetch);
   const secret = options.secret ?? process.env.APP_SECRET ?? '', setupCode = options.setupCode ?? process.env.SETUP_CODE ?? '';
   const origin = options.origin ?? process.env.APP_URL ?? (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://127.0.0.1:5180');
   const allowedOrigins = [...new Set([origin, ...[process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL].filter(Boolean).map(host => `https://${host}`)])];
@@ -46,6 +51,7 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
   const authCache = new AuthCache(), limiter = new InstanceRateLimiter();
   const store: DocumentStore | null = backingStore && {
     get: key => backingStore.get(key),
+    transact: backingStore.transact?.bind(backingStore),
     rate: (key, limit, seconds) => backingStore.rate(key, limit, seconds),
     async compareSet(key, revision, value, ttl) {
       if (key === 'auth') authCache.invalidate();
@@ -72,7 +78,8 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
           const peer = String(req.headers['x-vercel-forwarded-for'] ?? req.socket.remoteAddress ?? 'unknown').split(',')[0];
           if (!await store.rate(`auth:${createHash('sha256').update(peer).digest('hex')}`, 30, 600)) { json(res, 429, { error: 'rate-limited' }); return; }
         }
-        await handleAuth(store, req, res, raw, { secret, setupCode, origin, allowedOrigins }); return;
+        await handleAuth(store, req, res, raw, { secret, setupCode, origin, allowedOrigins });
+        return;
       }
       if (path === '/api/lite/image' && req.method === 'GET') {
         if (!sessionToken(req)) { json(res, 401, { error: 'login-required' }); return; }
@@ -89,28 +96,57 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         res.end(Buffer.from(wire.bytes, 'base64')); return;
       }
       const refreshSession = path === '/api/lite/sync' || path === '/api/me';
+      // Permission changes on another instance must apply before starting playback or a paid request.
+      if (['/api/lite/access','/api/lite/translate','/api/admin/translation/models'].includes(path) || path.startsWith('/api/admin/translation/keys/')) authCache.invalidate();
       const actor = await authenticate(store, req, authCache, refreshSession ? { res, secure: origin.startsWith('https:') } : undefined);
       if (!actor) { json(res, 401, { error: 'login-required' }); return; }
       let input: any = {}; if (raw.length) { try { input = JSON.parse(raw.toString('utf8')); } catch { json(res, 400, { error: 'invalid-json' }); return; } }
       const admin = () => { if (actor.role !== 'admin') throw Object.assign(new Error('admin-required'), { statusCode: 403 }); };
+      if (path === '/api/lite/recommendation-feedback' && req.method === 'POST') {
+        json(res,200,await recommendationFeedback(store,actor.id,input)); return;
+      }
       if (path === '/api/lite/diagnostics' && req.method === 'GET') {
         admin();
         if (!limiter.rate(`diagnostics:${actor.id}`, 30, 60)) { json(res, 429, { error: 'rate-limited' }); return; }
         json(res, 200, { limitsCheckedAt: '2026-10-05', vercel: { status: 'dashboard-only', metrics: vercelLimits, dashboard: 'https://vercel.com/dashboard/usage' },
           upstash: await quotas(), runtime: diagnostics.snapshot(), byedpi: { enabled: process.env.BYEDPI_ENABLED !== '0', strategy: process.env.BYEDPI_STRATEGY ?? 'tlsrec' } }); return;
       }
-      if (path === '/api/me') { json(res, 200, { id: actor.id, username: actor.username, role: actor.role }); return; }
+      if (path.startsWith('/api/lite/profile-pins/')) {
+        const action = path.slice('/api/lite/profile-pins/'.length);
+        if (req.method !== (action === 'status' ? 'GET' : 'POST')) { json(res,405,{ error:'method-not-allowed' }); return; }
+        json(res,200,await profilePins(store,actor.id,sessionToken(req)!,action,input)); return;
+      }
+      if (path === '/api/lite/access' && req.method === 'POST') {
+        if (!['video.watch','subtitles.add','subtitles.translate'].includes(input.permission)) throw new Error('invalid-request');
+        if (!actor.permissions.includes(input.permission)) { json(res,403,{error:'permission-denied'}); return; }
+        json(res,200,{permissions:actor.permissions}); return;
+      }
+      if (path === '/api/me') { const { profileGate, ...account } = actor; json(res, 200, account); return; }
       if (!limiter.rate(`api:${actor.id}`, 3000, 3600)) { json(res, 429, { error: 'rate-limited' }); return; }
+      if (path.startsWith('/api/lite/plugins/')) {
+        json(res,200,await pluginRoute(store,actor,req.method ?? 'GET',path.slice('/api/lite/plugins'.length),input)); return;
+      }
       if (path === '/api/lite/sync' && req.method === 'POST') {
         if (input.accountId !== undefined && input.accountId !== actor.id) { json(res, 401, { error: 'account-changed' }); return; }
         if (input.sharedRevision !== undefined && (!Number.isSafeInteger(input.sharedRevision) || input.sharedRevision < 0)) throw new Error('invalid-sync');
         const result = await synchronize(store, actor.id, input);
-        let shared;
-        if (input.sharedRevision !== undefined) {
-          const row = await store.get('shared');
-          if (row.revision !== input.sharedRevision) shared = row;
+        if (actor.profileGate) {
+          for (const change of input.changes) {
+            if (change.value !== null || result.rows[change.key]?.value !== null) continue;
+            const [table, profile] = JSON.parse(change.key);
+            if (table === 'profiles') await profilePins(store,actor.id,sessionToken(req)!,'forget',{profile});
+          }
         }
-        const envelope = { ...result, ...(input.protocol === 2 ? { protocol: 2 } : {}) };
+        let shared, pluginDelta;
+        if (input.sharedRevision !== undefined) {
+          const row = await readShared(store,secret);
+          if (row.revision !== input.sharedRevision) {
+            if (input.protocol===2 && typeof input.sourceRevision==='number' && row.value?.sourceRevision===input.sourceRevision)
+              pluginDelta={revision:row.revision,plugins:row.value.plugins ?? []};
+            else shared=row;
+          }
+        }
+        const envelope = { ...result, ...(pluginDelta ? {pluginDelta} : {}), ...(input.protocol === 2 ? { protocol: 2 } : {}) };
         if (input.protocol === 2 && shared && Buffer.byteLength(JSON.stringify({ ...envelope, shared })) > MAX_BODY) {
           json(res, 200, { ...envelope, sharedDeferred: true });
         } else json(res, 200, { ...envelope, ...(shared ? { shared } : {}) });
@@ -126,15 +162,33 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         });
         res.writeHead(204); res.end(); return;
       }
+      if (path === '/api/lite/source-preferences' && req.method === 'POST') {
+        json(res,200,await runtimePreferences(store,secret,input.id,input.ref,actor.role==='admin')); return;
+      }
       if (path === '/api/lite/shared') {
         if (req.method === 'PUT') {
           admin(); validateShared(input.value);
-          if (!await store.compareSet('shared', input.revision, input.value)) { json(res, 409, { error: 'shared-settings-conflict' }); return; }
-        } else if (req.method !== 'GET') throw new Error('invalid-request');
-        json(res, 200, await store.get('shared')); return;
+          json(res,200,await saveShared(store,secret,input.revision,input.value));
+        } else if (req.method === 'GET') json(res,200,await readShared(store,secret));
+        else throw new Error('invalid-request');
+        return;
       }
-      const needsSecrets = path === '/api/lite/config' || path === '/api/lite/tmdb' || path === '/api/lite/translate' || path.startsWith('/api/admin/tmdb/') || path.startsWith('/api/admin/translation/') || path === '/api/translation/config';
+      const needsSecrets = ['/api/admin/catalog-providers/config','/api/lite/boxoffice','/api/lite/trailer-check'].includes(path) || path === '/api/lite/config' || path === '/api/lite/tmdb' || path === '/api/lite/translate' || path.startsWith('/api/admin/tmdb/') || path.startsWith('/api/admin/translation/') || path === '/api/translation/config';
       const secretsRow = needsSecrets ? await store.get('secrets') : { revision: 0, value: null }, secrets = decrypt(secretsRow.value ?? undefined, secret);
+      if (path === '/api/admin/catalog-providers/config') {
+        admin();
+        if (req.method === 'PATCH') {
+          secrets.catalogKeys = changeCatalogKey(secrets.catalogKeys, input);
+          if (!await store.compareSet('secrets',secretsRow.revision,encrypt(secrets,secret))) throw new Error('storage-conflict');
+        } else if (req.method !== 'GET') throw new Error('invalid-request');
+        json(res,200,catalogKeyView(secrets.catalogKeys)); return;
+      }
+      if (path === '/api/lite/boxoffice' && req.method === 'POST') {
+        json(res,200,await providerBroker.boxoffice(input,secrets.catalogKeys,abort.signal)); return;
+      }
+      if (path === '/api/lite/trailer-check' && req.method === 'POST') {
+        json(res,200,await providerBroker.trailers(input,secrets.catalogKeys)); return;
+      }
       if (path === '/api/admin/tmdb/config') {
         admin();
         if (req.method === 'PATCH') {
@@ -144,7 +198,11 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         }
         json(res, 200, safeTmdb(secrets.tmdb ?? {})); return;
       }
-      if (path === '/api/lite/config') { json(res, 200, { tmdb: safeTmdb(secrets.tmdb ?? {}), translation: translationView(secrets.translation) }); return; }
+      if (path === '/api/lite/config') {
+        if (req.headers['x-moa-access-version'] !== '1' && (actor.permissions.length < 3 || actor.profileGate)) {
+          json(res,409,{error:'client-update-required'}); return;
+        }
+        json(res, 200, { ...catalogKeyView(secrets.catalogKeys), tmdb: safeTmdb(secrets.tmdb ?? {}), translation: translationView(readTranslation(secrets)) }); return; }
       if (path === '/api/lite/tmdb' && req.method === 'POST') {
         const target = new URL(input.url);
         if (target.origin !== 'https://api.themoviedb.org' || !target.pathname.startsWith('/3/') || target.username || target.password || target.hash) throw new Error('invalid-request');
@@ -155,25 +213,42 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         if (!response.ok) await response.body?.cancel();
         json(res, 200, { status: response.status, value: response.ok ? await response.json() : null, ...(retryAfter ? { retryAfter } : {}) }); return;
       }
-      if (path === '/api/translation/config') { json(res, 200, translationView(secrets.translation)); return; }
+      if (path === '/api/translation/config') { json(res, 200, translationView(readTranslation(secrets))); return; }
       if (path === '/api/admin/translation/config' && req.method === 'PATCH') {
-        admin(); const next = { ...defaultTranslation, ...secrets.translation }, fields = ['apiKey', 'addKeys', 'removeKeyIds', 'model', 'enabled', 'clearKey', 'batchSize', 'requestIntervalMs', 'retryCount'];
-        if (Object.keys(input).some(k => !fields.includes(k))) throw new Error('invalid-request');
-        if (input.model !== undefined && (typeof input.model !== 'string' || !validModel(input.model)) || input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new Error('invalid-request');
-        for (const [name, min, max] of [['batchSize', 10, 300], ['requestIntervalMs', 0, 60000], ['retryCount', 0, 5]] as const) if (input[name] !== undefined && (!Number.isInteger(input[name]) || input[name] < min || input[name] > max)) throw new Error('invalid-request');
-        if (!Array.isArray(input.addKeys ?? [])) throw new Error('invalid-request');
-        const additions = [...(input.apiKey !== undefined ? [input.apiKey] : []), ...(input.addKeys ?? [])].map(key => typeof key === 'string' ? key.trim() : key);
-        if (additions.some(key => !validGeminiKey(key))) throw new Error('translation-key-invalid');
-        next.apiKeys = [...new Set([...(input.clearKey ? [] : next.apiKeys.filter((key: string) => !(input.removeKeyIds ?? []).includes(createHash('sha256').update(key).digest('hex').slice(0, 16)))), ...additions])];
-        if (next.apiKeys.length > 8) throw new Error('translation-too-many-keys');
-        for (const key of ['model', 'enabled', 'batchSize', 'requestIntervalMs', 'retryCount']) if (input[key] !== undefined) next[key] = input[key];
-        secrets.translation = next;
+        admin(); const next = patchTranslation(readTranslation(secrets), input);
+        storeTranslation(secrets,next);
         if (!await store.compareSet('secrets', secretsRow.revision, encrypt(secrets, secret))) throw new Error('storage-conflict');
         json(res, 200, translationView(next)); return;
       }
-      if (path === '/api/admin/translation/models') { admin(); const cfg = { ...defaultTranslation, ...secrets.translation }; if (!cfg.apiKeys.length) throw new Error('translation-not-configured'); json(res, 200, { models: await new Gemini(options.translationFetch).models(cfg.apiKeys[0], abort.signal) }); return; }
+      const testKeyId = /^\/api\/admin\/translation\/keys\/([0-9a-f]{16})\/test$/.exec(path)?.[1];
+      if (testKeyId && req.method === 'POST') {
+        admin();
+        const cfg = readTranslation(secrets), key = cfg.apiKeys.find(k => keyId(k) === testKeyId);
+        if (!key) throw Object.assign(new Error('translation-key-not-found'), { statusCode:404 });
+        let result: {ok:boolean;error?:string} = {ok:true};
+        try {
+          await new TranslationClient(options.translationFetch).translate(key,cfg.model,[{id:0,text:'Hello.'}],{title:'',sourceLanguage:'en'},AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]),cfg);
+        } catch (error: any) {
+          if (abort.signal.aborted) throw error;
+          result = {ok:false,error:error.error ?? 'translation-unavailable'};
+        }
+        // Concurrent explicit tests merge only their own result, provided the endpoint, key and model still match.
+        const saved = await updateDocument(store,'secrets',(ciphertext:string) => {
+          const current = decrypt(ciphertext,secret), active = readTranslation(current);
+          if (endpointId(cfg) !== endpointId(active) || active.model !== cfg.model || !active.apiKeys.includes(key)) throw Object.assign(new Error('translation-config-changed'),{statusCode:409});
+          active.tests[testKeyId] = result; storeTranslation(current,active); return encrypt(current,secret);
+        });
+        json(res,200,translationView(readTranslation(decrypt(saved.value,secret)))); return;
+      }
+      if (path === '/api/admin/translation/models' && req.method === 'GET') {
+        admin(); const cfg = readTranslation(secrets);
+        if (!cfg.apiKeys.length) throw new Error('translation-not-configured');
+        json(res,200,{ models:await new TranslationClient(options.translationFetch).models(cfg.apiKeys[0],abort.signal,cfg) }); return;
+      }
       if (path === '/api/lite/translate' && req.method === 'POST') {
-        const cfg = { ...defaultTranslation, ...secrets.translation };
+        const cfg = readTranslation(secrets);
+        if (!actor.permissions.includes('subtitles.translate')) throw Object.assign(new Error('permission-denied'), {statusCode:403});
+        if ((input.endpoint ?? endpointId({provider:'gemini',baseUrl:'https://generativelanguage.googleapis.com/v1beta'})) !== endpointId(cfg) || input.model !== undefined && input.model !== cfg.model) throw Object.assign(new Error('translation-config-changed'),{statusCode:409});
         if (!cfg.enabled) throw new Error('translation-disabled'); if (!cfg.apiKeys.length) throw new Error('translation-not-configured');
         if (!Array.isArray(input.lines) || !input.lines.length || input.lines.length > cfg.batchSize || input.lines.some((line: any) => !Number.isInteger(line.id) || typeof line.text !== 'string' || line.text.length > 18000) || JSON.stringify(input).length > 150000) throw new Error('invalid-request');
         const turn = await updateDocument(store, 'translation-turn', (saved: any) => {
@@ -183,7 +258,7 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
         });
         // Exactly one provider request per invocation. Browser retries rotate to the next key.
         const key = cfg.apiKeys[turn.value.counter % cfg.apiKeys.length];
-        const result = await new Gemini(options.translationFetch).translate(key, cfg.model, input.lines, input.context ?? { title: '', sourceLanguage: '' }, abort.signal);
+        const result = await new TranslationClient(options.translationFetch).translate(key, cfg.model, input.lines, input.context ?? { title: '', sourceLanguage: '' }, abort.signal, cfg);
         json(res, 200, result); return;
       }
       if (path === '/api/lite/convert' && req.method === 'POST') { if (typeof input.content !== 'string' || Buffer.byteLength(input.content) > 1024 * 1024) throw new Error('invalid-request'); json(res, 200, convertSubtitle(input.content, input.format)); return; }
@@ -238,9 +313,17 @@ export function createLiteApplication(options: { store?: DocumentStore; secret?:
 function validateShared(value: any) {
   if (!value || !Array.isArray(value.repositories) || !Array.isArray(value.sources) || value.repositories.length > 30 || value.sources.length > 100 || JSON.stringify(value).length > 2_000_000) throw new Error('invalid-request');
   for (const repo of value.repositories) { const url = new URL(repo.url); if (url.protocol !== 'https:' || url.username || url.password || repo.kind !== 'mangayomi-js') throw new Error('invalid-request'); }
-  for (const source of value.sources) {
+  const backups=value.backups ?? [];
+  if (!Array.isArray(backups) || backups.length>value.sources.length || new Set(backups.map(row=>row.source_id)).size!==backups.length) throw new Error('invalid-request');
+  const installed=new Set(value.sources.map((row:any)=>row.id));
+  if (installed.size!==value.sources.length) throw new Error('invalid-request');
+  for (const backup of backups) {
+    if (!installed.has(backup.source_id) || typeof backup.code!=='string') throw new Error('invalid-request');
+    if (!backup.sha256) backup.sha256=createHash('sha256').update(backup.code).digest('hex');
+  }
+  for (const source of [...value.sources,...backups]) {
     const entry = JSON.parse(source.installed_entry ?? source.entry);
-    if (entry.format !== 'mangayomi-js' || !/^[a-f0-9]{40}$/.test(source.id) || typeof source.code !== 'string' || Buffer.byteLength(source.code) > 1024 * 1024 || createHash('sha256').update(source.code).digest('hex') !== source.sha256) throw new Error('invalid-request');
+    if (entry.format !== 'mangayomi-js' || !/^[a-f0-9]{40}$/.test(source.id ?? source.source_id) || typeof source.code !== 'string' || Buffer.byteLength(source.code) > 1024 * 1024 || createHash('sha256').update(source.code).digest('hex') !== source.sha256) throw new Error('invalid-request');
     parseRepository([{ ...entry, sourceCodeLanguage: 1 }]);
   }
 }

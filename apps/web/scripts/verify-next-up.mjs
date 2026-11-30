@@ -43,6 +43,8 @@ try {
     { name: 'untouched card automatically advances after the configured five seconds', at: 1351, lead: 90, delay: 5, auto: true },
     { name: 'configured lead resume counts down instead of jumping immediately', resume: 1351, lead: 90, auto: true },
     { name: 'a countdown crossing EOF is not restarted', at: 1439.1, lead: 1, auto: true, crossesEnd: true },
+    { name: 'TheIntroDB series ending triggers the existing next episode offer', mediaType:'series', at:1321, remoteMarkers:{...ending,source:'theintrodb'}, auto:true, general:true },
+    { name: 'TheIntroDB movie lookup stays disabled by the profile', mediaType:'movie', at:1321, general:false },
     { name: 'AniSkip ending keeps early autoplay', at: 1321, markers: ending, auto: true },
     { name: 'AniSkip timing overrides an unmarked lead setting', at: 1321, lead: 30, markers: ending, auto: true },
     { name: 'PC mouse cancellation hides after three idle seconds and resets on activity', at: 1351, lead: 90, cancel: 'mouse', repeat: true, width: 1280 },
@@ -80,6 +82,7 @@ try {
     const context = await browser.newContext({ viewport: { width: scenario.width ?? 390, height: 844 }, hasTouch: !scenario.width });
     await context.addInitScript(remote => { localStorage.setItem('moa.profile', 'test'); localStorage.setItem('moa.remoteMode', remote ? 'on' : 'off'); }, scenario.cancel?.startsWith('remote') || scenario.remote === true);
     const sessions = [], errors = [];
+    let generalMarkerCalls = 0;
     let lead = scenario.lead ?? 0;
     const streams = [4320, 2160, 1440, 1080, 720, 540, 480, 360].map(height => ({ id: String(height), label: 'Fixture ' + height, height }));
     let releaseMarkers;
@@ -97,11 +100,11 @@ try {
       if (url.pathname === '/api/playback' && request.method() === 'POST') {
         const body = request.postDataJSON(); sessions.push(body.episodeId);
         const nextEpisode = body.episodeId === 'ep' ? 'ep2' : scenario.resetTimer && body.episodeId === 'ep2' ? 'ep3' : null;
-        return json({ sessionId: `session-${sessions.length}`, episodeId: body.episodeId, episodeLabel: body.episodeId, mediaId: 'm', mediaTitle: 'Next-up fixture', mediaType: 'anime', mode: 'direct', ...(scenario.compact ? { streams, streamId: body.streamId ?? streams[0].id } : {}), mime, url: mediaUrl, duration: 1440, startPosition: body.startPosition ?? (body.episodeId === 'ep' ? scenario.resume ?? 0 : 0), resumeFromHistory: Boolean(scenario.resume), subtitles: [], audioTracks: [], next: nextEpisode ? { episodeId: nextEpisode, label: nextEpisode, title: '다음 회차' } : null, markers: scenario.markers });
+        return json({ sessionId: `session-${sessions.length}`, episodeId: body.episodeId, episodeLabel: body.episodeId, mediaId: 'm', mediaTitle: 'Next-up fixture', mediaType: scenario.mediaType || 'anime', mode: 'direct', ...(scenario.compact ? { streams, streamId: body.streamId ?? streams[0].id } : {}), mime, url: mediaUrl, duration: 1440, startPosition: body.startPosition ?? (body.episodeId === 'ep' ? scenario.resume ?? 0 : 0), resumeFromHistory: Boolean(scenario.resume), subtitles: [], audioTracks: [], next: nextEpisode ? { episodeId: nextEpisode, label: nextEpisode, title: '다음 회차' } : null, markers: scenario.markers });
       }
       if (url.pathname === '/api/settings') {
         if (request.method() === 'PATCH') lead = request.postDataJSON().nextEpisodeLeadSeconds;
-        return json({ autoFetchSubtitles: false, autoplayNext: !scenario.disabled, autoplayDelay: scenario.delay ?? 2, nextEpisodeLeadSeconds: lead, defaultSubtitleLang: 'ko', subtitleSize: 'medium' });
+        return json({ generalSkipEnabled:scenario.general, autoFetchSubtitles: false, autoplayNext: !scenario.disabled, autoplayDelay: scenario.delay ?? 2, nextEpisodeLeadSeconds: lead, defaultSubtitleLang: 'ko', subtitleSize: 'medium' });
       }
       if (url.pathname === '/api/profiles') return json([{ id: 'test', name: 'Fixture' }]);
       if (url.pathname === '/api/sources') return json([]);
@@ -110,7 +113,7 @@ try {
       if (url.pathname === '/api/translation/config') return json({ configured: false });
       if (url.pathname === '/api/media/m') return json({ id: 'm', title: 'Next-up fixture', type: 'anime', seasons: [] });
       if (url.pathname === '/api/media') return json({ items: [], total: 0 });
-      if (url.pathname.endsWith('/markers')) { if (scenario.pending) await pendingMarkers; return json({ status: 'unavailable' }).catch(() => {}); }
+      if (url.pathname.endsWith('/markers')) { if(scenario.general !== undefined) generalMarkerCalls++; if(scenario.remoteMarkers) return json({markers:scenario.remoteMarkers,status:'ready'}); if (scenario.pending) await pendingMarkers; return json({ status: 'unavailable' }).catch(() => {}); }
       return route.fulfill({ status: 204 });
     });
     const page = await context.newPage();
@@ -146,6 +149,9 @@ try {
           if (stream === streams.at(-1)) assert(await quality.evaluate(row => row.scrollLeft > 0));
           await option.click();
           await page.waitForFunction(() => !document.querySelector('.panel-settings') && document.querySelector('video')?.readyState >= 2);
+          // Keep the controls visible while checking the selected quality on the newly loaded stream.
+          await page.locator('.player-video').evaluate(video => video.pause());
+          await page.locator('.player.is-chrome').waitFor();
           await page.getByRole('button', { name: '재생 설정', exact: true }).click();
           await quality.locator('button[aria-pressed="true"]').filter({ hasText: stream.height + 'p' }).waitFor();
         }
@@ -216,7 +222,7 @@ try {
       } else if (scenario.auto) {
         if (!scenario.pending) {
           await page.locator('.next-countdown').waitFor();
-          if (!scenario.crossesEnd) await page.locator('.next-card').getByRole('button', { name: scenario.markers?.creditsStart !== undefined ? '엔딩 보기' : '계속 보기', exact: true }).waitFor();
+          if (!scenario.crossesEnd) await page.locator('.next-card').getByRole('button', { name: (scenario.markers || scenario.remoteMarkers)?.creditsStart !== undefined ? '엔딩 보기' : '계속 보기', exact: true }).waitFor();
           assert.deepEqual(sessions, ['ep'], 'countdown must precede transition');
           if (scenario.delay === 5) { await page.waitForTimeout(3500); assert.deepEqual(sessions, ['ep'], 'configured five-second delay must be honored'); }
         }
@@ -371,6 +377,7 @@ try {
         } else await page.waitForURL('**/watch/ep2');
       }
       assert.deepEqual(errors, []);
+      if (scenario.general !== undefined) assert.equal(generalMarkerCalls > 0,scenario.general);
       console.log(`PASS: ${scenario.name}`);
     } catch (error) {
       console.error('FAILED:', scenario.name, { url: page.url(), sessions, state: await page.evaluate(() => {

@@ -1,3 +1,10 @@
+import { SubtitleSyncControls } from '../player/SubtitleSyncControls';
+import { checkSubtitleAlignment, subtitleAlignmentReference, type RenderAlignment } from '../player/subtitle-sync';
+import { Anime4kStatusNote, type Anime4kStatus } from '../player/Anime4kStatusNote';
+import { PluginTools, PluginScripts } from '../features/plugins/PluginSlots';
+import { CastButton } from '../player/CastButton';
+import type { CastMedia } from '../player/cast';
+import { EndRecommendation } from '../player/EndRecommendation';
 import { nextUpTiming } from '../player/next-up';
 import { QualityControl, ServerControl, preferredHeight } from '../player/QualityControl';
 import { mergePlaybackMarkers } from '../player/skip-markers';
@@ -5,9 +12,9 @@ import { SubtitleStyleControls } from '../components/SubtitleStyleControls';
 import { documentPipSupported, useDocumentPip } from "../player/document-pip";
 import { createPortal } from "react-dom";
 import { cachedUpload, cacheSelectedUpload } from '../player/subtitle-file-cache';
-import { importSubtitleFile, SUBTITLE_FILES } from '../player/subtitle-files';
+import { importSubtitleFile, saveSubtitleBlob, SUBTITLE_FILES } from '../player/subtitle-files';
 import { preparePlayback, retirePlayback } from '../player/session-lifecycle';
-import { subtitlesOffForTitle, rememberSubtitlesOff, subtitleOffsetForEpisode, rememberSubtitleOffset, subtitlePreference, rememberSubtitle, restoreSubtitle, publishSubtitleChoice } from "../player/subtitle-preference";
+import { subtitlesOffForTitle, rememberSubtitlesOff, subtitleOffsetKey, manualSubtitleOffset, rememberSubtitleOffset, subtitlePreference, rememberSubtitle, restoreSubtitle, publishSubtitleChoice } from "../player/subtitle-preference";
 import { enterFullscreen } from "../lib/playback-fullscreen";
 import { sampleResumeSeconds, storeResumeScene } from '../player/resume-scene';
 import { SeekPreview } from '../player/SeekPreview';
@@ -120,7 +127,7 @@ function useNoPageZoom() {
   }, []);
 }
 
-type SubtitleCarry = { episodeId: string; track: SubtitleTrack | null; offset: number };
+type SubtitleCarry = { episodeId: string; track: SubtitleTrack | null; offset?: number };
 
 export function WatchPage() {
   useNoPageZoom();
@@ -146,7 +153,10 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const navigate = useNavigate();
   const client = useQueryClient();
   const settings = useSettings().data;
-  const owner = useMe().data?.id;
+  const account = useMe().data;
+  const owner = account?.id;
+  const canAddSubtitles = !!account && (account.permissions?.includes('subtitles.add') ?? true);
+  const canTranslate = !!account && (account.permissions?.includes('subtitles.translate') ?? true);
   const [viewingProfile] = useState(currentProfileId);
   const t = params.get("t");
   const { retry, session, error: sessionError, switchAudio, audioTrackId, switchStream, advanceStream, compatible, switchCompatibility } = useSession(episodeId, t === null ? null : Number(t));
@@ -201,6 +211,21 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     const key = playerShortcutLabel(prefs.playerShortcuts[action]);
     return key ? `${label} (${key})` : label;
   };
+  const castProgress = useRef<{position: number; duration: number} | null>(null);
+  const [casting, setCasting] = useState(false);
+  const [airplayMedia, setAirplayMedia] = useState<CastMedia | null>(null);
+  const [animeStatus, setAnimeStatus] = useState<Anime4kStatus>('waiting');
+  useEffect(() => {
+    const v = video.current;
+    if (!v || !session || !prefs.experimentalAnime4k) return;
+    if (casting || airplayMedia) { setAnimeStatus('remote'); return; }
+    if (session.live || pipWindow) { setAnimeStatus(session.live ? 'live' : 'pip'); return; }
+    let closed = false, release: (() => void) | undefined;
+    void import('../player/anime4k').then(({attachAnime4k}) => {
+      if (!closed) release = attachAnime4k(v, session.url, setAnimeStatus);
+    }).catch(() => { if (!closed) setAnimeStatus('filterError'); });
+    return () => { closed = true; release?.(); };
+  }, [session, prefs.experimentalAnime4k, pipWindow, casting, airplayMedia]);
   const step = prefs.seekStep;
   const [boost, setBoost] = useState(false);
   const [ended, setEnded] = useState(false);
@@ -223,7 +248,25 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     v.addEventListener("emptied", update);
     return () => { v.removeEventListener("resize", update); v.removeEventListener("emptied", update); };
   }, [session]);
-  const [subOffset, setSubOffset] = useState(0);
+  const [manualOffset, setManualOffset] = useState(() => carry?.offset ?? manualSubtitleOffset(episodeId));
+  const [offsetSaveFailed, setOffsetSaveFailed] = useState(false);
+  useEffect(() => {
+    const refresh = (event: StorageEvent) => {
+      if (event.storageArea === localStorage && (event.key === null || event.key === subtitleOffsetKey(episodeId))) {
+        setManualOffset(manualSubtitleOffset(episodeId)); setOffsetSaveFailed(false);
+      }
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [episodeId]);
+  const [alignment, setAlignment] = useState<{key: string; result: RenderAlignment; url?: string}>();
+  const segmented = settings?.experimentalSegmentedSubtitleSync === true;
+  const alignmentKey = JSON.stringify([session?.sessionId, subtitle?.id, subtitle?.url, segmented]);
+  const applied = settings?.experimentalSubtitleSync && manualOffset === undefined && alignment?.key === alignmentKey ? alignment : undefined;
+  const renderTrack = useMemo(() => subtitle && applied?.url ? {...subtitle, url: applied.url, receiverUrl: undefined} : subtitle, [subtitle, applied?.url]);
+  const renderOffset = manualOffset ?? applied?.result.offsetSeconds ?? 0;
+  const timing = applied?.result.step;
+  const subOffset = timing ? (time >= timing.boundary + timing.after ? timing.after : timing.before) : renderOffset;
   const subOffsetRef = useRef(0);
   const saveSettings = useSaveSettings();
   const subSize = settings?.subtitleSize ?? 'medium';
@@ -232,13 +275,14 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const subShadow = settings?.subtitleShadow ?? 'original';
   const subOutline = settings?.subtitleOutline ?? 'original';
   const subScale = settings?.subtitleScale ?? undefined;
+  const preserveAss = settings?.subtitlePreserveAss === true;
   const subPadding = settings?.subtitlePadding ?? 6;
   const originalSubAppearance = (subScale === undefined ? subSize === 'medium' : subScale === 100) && subBackground === 'original' && subShadow === 'original' && subOutline === 'original' && subHeight === 0;
   useEffect(() => { subs.current?.setHeight(subHeight); }, [subHeight, subtitle, session]);
-  useEffect(() => { void subs.current?.setAppearance({ size: subSize, background: subBackground, shadow: subShadow, outline: subOutline, scale: subScale, padding: subPadding }).catch(() => {}); }, [subSize, subBackground, subShadow, subOutline, subScale, subPadding, subtitle, session]);
+  useEffect(() => { void subs.current?.setAppearance({ size: subSize, background: airplayMedia ? 'original' : subBackground, shadow: airplayMedia ? 'original' : subShadow, outline: airplayMedia ? 'original' : subOutline, scale: subScale, padding: subPadding, preserveAss }).catch(() => {}); }, [subSize, subBackground, subShadow, subOutline, subScale, subPadding, preserveAss, subtitle, session, airplayMedia]);
   const [extraSubs, setExtraSubs] = useState<SubtitleTrack[]>(() => carry?.track ? [carry.track] : []);
   const [online, setOnline] = useState<{ status: "idle" | "searching" | "done" | "error"; result?: OnlineSubtitleSearch; applying?: string }>({ status: "idle" });
-  const [notice, setNotice] = useState<string | { text: string; action: { label: string; run: () => void } } | null>(null);
+  const [notice, setNotice] = useState<string | { text: string; action?: { label: string; run: () => void } } | null>(null);
   const onlineAbort = useRef<AbortController | null>(null);
   const applyAbort = useRef<AbortController | null>(null);
   // Reserve the carried choice before a resumed translation can return its first cue.
@@ -259,12 +303,14 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const ownerRef = useRef(owner);
   ownerRef.current = owner;
   const saveProgress = useCallback((keepalive = false, v = video.current) => {
-    if (!session || session.live || !v || !Number.isFinite(v.duration) || !v.duration || v.currentTime < 1) return;
-    const position = v.currentTime, account = ownerRef.current;
-    const frame = (keepalive || v.paused) && sampler.current?.id === session.sessionId && devicePrefs().showResumeScene
+    if (!session || session.live || !v) return;
+    const position = castProgress.current?.position ?? v.currentTime, duration = castProgress.current?.duration ?? v.duration;
+    if (!Number.isFinite(duration) || !duration || position < 1) return;
+    const account = ownerRef.current;
+    const frame = !castProgress.current && (keepalive || v.paused) && sampler.current?.id === session.sessionId && devicePrefs().showResumeScene
       ? sampler.current.frames.sceneFor(position) : undefined;
     lastSaved.current = position;
-    void api<import("@moa/shared").EpisodeProgress>("/progress", { method: "POST", body: { episodeId: session.episodeId, position: v.currentTime, duration: v.duration || session.duration, ...(session.continueVisibility && { continueVisibility: session.continueVisibility }) }, keepalive }).then(saved => {
+    void api<import("@moa/shared").EpisodeProgress>("/progress", { method: "POST", body: { episodeId: session.episodeId, position, duration, ...(session.continueVisibility && { continueVisibility: session.continueVisibility }) }, keepalive }).then(saved => {
       if (frame && account && viewingProfile && account === ownerRef.current && viewingProfile === currentProfileId()
         && devicePrefs().showResumeScene && !saved?.completed && saved?.updatedAt)
         storeResumeScene(account, viewingProfile, session.mediaId, session.episodeId, saved.updatedAt, saved.position, frame);
@@ -276,6 +322,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   /* ---------- attach ---------- */
   useEffect(() => {
     const v = video.current;
+    castProgress.current = null; setCasting(false); setAirplayMedia(null);
     if (!session || !v) return;
     let disposed = false;
     let advancedStream = false;
@@ -293,13 +340,13 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       if (session.runtimeDependent && runtimeRecoveries.current < 1) {
         advancedStream = true; runtimeRecoveries.current++;
         resumePlaying.current = v.readyState === 0 || !v.paused;
-        setNotice("재생 연결을 복구하고 있습니다.");
+        setNotice({text: "재생 연결을 복구하고 있습니다."});
         retry(session.live ? 0 : v.currentTime || start, true);
         return;
       }
       if (advanceStream(session.live ? 0 : v.currentTime || start)) {
         advancedStream = true;
-        setNotice("다른 재생 서버에 연결하고 있습니다.");
+        setNotice({text: "다른 재생 서버에 연결하고 있습니다."});
       } else setFatal(message);
     };
     failPlayback.current = onFailure;
@@ -317,7 +364,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     }).catch(() => { if(!disposed) onFailure("이 영상을 재생하지 못했습니다."); });
     subs.current = new SubtitleController(v, session.fonts);
     subs.current.setHeight(subHeight);
-    void subs.current.setAppearance({size:subSize,background:subBackground,shadow:subShadow,outline:subOutline,scale:subScale,padding:subPadding}).catch(()=>{});
+    void subs.current.setAppearance({size:subSize,background:subBackground,shadow:subShadow,outline:subOutline,scale:subScale,padding:subPadding,preserveAss}).catch(()=>{});
     return () => {
       disposed = true;
       failPlayback.current = ()=>{};
@@ -358,7 +405,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   useEffect(() => {
     if (!session || !settings || initializedSubtitles.current === session) return;
     initializedSubtitles.current = session;
-    const remembered = subtitlePreference(episodeId);
+    const remembered = subtitlePreference(episodeId,session.subtitleMemory);
     const portable = session.subtitleChoiceId;
     if (portable !== undefined || remembered !== undefined) {
       subtitleChoice.current ||= 1;
@@ -398,9 +445,34 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     const preferred = settings.defaultSubtitleLang;
     // Saved AI translations are listed but only shown when the viewer picks them.
     const own = session.subtitles.filter(track => !isTranslationTrack(track));
-    setSubtitle(subtitlesOffForTitle(session.mediaId) || preferred === "off" ? null
+    setSubtitle(subtitlesOffForTitle(session.mediaId,session.subtitleMemory) || preferred === "off" ? null
       : own.find(track => track.lang === preferred) ?? own.find(track => track.default) ?? own[0] ?? null);
   }, [session, settings]);
+
+  useLayoutEffect(() => {
+    subOffsetRef.current = renderOffset;
+    subs.current?.setOffset(airplayMedia ? 0 : renderOffset);
+  }, [renderOffset, session, airplayMedia]);
+  const previouslyManual = useRef<string | null>(null);
+  useEffect(() => {
+    setAlignment(undefined);
+    if (manualOffset !== undefined) { previouslyManual.current = alignmentKey; return; }
+    if (!session || !subtitle || !settings?.experimentalSubtitleSync) return;
+    const restoring = previouslyManual.current === alignmentKey;
+    previouslyManual.current = null;
+    const stop = new AbortController(), choice = subtitleChoice.current;
+    let url: string | undefined;
+    void checkSubtitleAlignment(subtitle, session, stop.signal, segmented).then(result => {
+      if (stop.signal.aborted || choice !== subtitleChoice.current) return;
+      if (result.status === 'aligned') {
+        url = result.blob && URL.createObjectURL(result.blob);
+        setAlignment({key: alignmentKey, result, url});
+      } else if (result.status === 'mismatch' && !choice && !restoring) {
+        setSubtitle(session.subtitles.find(track => track.source !== 'online' && !isTranslationTrack(track)) ?? null);
+      }
+    });
+    return () => { stop.abort(); if (url) URL.revokeObjectURL(url); };
+  }, [session, subtitle, manualOffset, settings?.experimentalSubtitleSync, segmented, alignmentKey]);
 
   const [subtitleRetry, setSubtitleRetry] = useState(0);
   const shownTrack = useRef<{ controller: SubtitleController | null; track: SubtitleTrack | null; retry: number; failed: boolean }>({
@@ -408,6 +480,9 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   });
   useEffect(() => {
     const controller = subs.current;
+    const subtitle: SubtitleTrack | null = airplayMedia ? airplayMedia.subtitle ? {
+      ...airplayMedia.subtitle, id: 'receiver-caption', format: 'vtt'
+    } : null : renderTrack;
     const previous = shownTrack.current;
     const sameId = Boolean(subtitle && previous.controller === controller && previous.track?.id === subtitle.id);
     if (sameId && previous.track?.url === subtitle?.url && previous.retry === subtitleRetry) return;
@@ -421,15 +496,16 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       setNotice("자막을 불러오지 못했어요. 자막을 다시 선택해 주세요.");
     };
     // Live translations replace cues in place. A retry of the same URL must create a fresh track.
-    const revision = sameId && subtitle && previous.track?.url !== subtitle.url && previous.track?.format === subtitle.format;
+    const renderCopyChanged = !!applied?.url || previous.track?.url !== subtitle?.url && subtitle?.source === 'online';
+    const revision = sameId && subtitle && !renderCopyChanged && previous.track?.url !== subtitle.url && previous.track?.format === subtitle.format;
     const load = revision
       ? controller.replace(subtitle).catch(error => {
           if (subtitle.format === 'ass' && active()) return controller.show(subtitle);
           throw error;
         })
       : controller.show(subtitle, reportFailure);
-    void load.then(() => { if (active()) controller.setOffset(subOffsetRef.current); }).catch(reportFailure);
-  }, [subtitle, session, subtitleRetry]);
+    void load.then(() => { if (active()) controller.setOffset(airplayMedia ? 0 : subOffsetRef.current); }).catch(reportFailure);
+  }, [renderTrack, session, subtitleRetry, airplayMedia]);
 
   useEffect(() => {
     if(!session?.streams?.length || !waiting || fatal) return;
@@ -443,7 +519,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     return [...list, ...extraSubs.filter(extra => !list.some(track => track.id === extra.id))];
   }, [session, extraSubs]);
   const searchOnline = useCallback(async (manual?: OnlineSubtitleQuery, refresh = false) => {
-    if (!session) return null;
+    if (!session || !canAddSubtitles) return null;
     onlineAbort.current?.abort();
     const controller = new AbortController();
     onlineAbort.current = controller;
@@ -460,7 +536,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       if (!controller.signal.aborted) setOnline({ status: "error" });
       return null;
     }
-  }, [session]);
+  }, [session,canAddSubtitles]);
   const applyOnline = useCallback(async (result: OnlineSubtitleSearch, candidateId: string, quiet = false, choice = subtitleChoice.current) => {
     if (!session) return;
     if (quiet && subtitleChoice.current !== choice) return;
@@ -473,6 +549,10 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       const track = await api<SubtitleTrack>(`/episodes/${encodeURIComponent(session.episodeId)}/subtitles/online`, { method: "POST", body: { searchId: result.searchId, candidateId }, signal: controller.signal });
       if (controller.signal.aborted || subtitleChoice.current !== choice) return;
       setExtraSubs(list => [...list.filter(item => item.id !== track.id), track]);
+      if (quiet && settings?.experimentalSubtitleSync && manualOffset === undefined) {
+        const evidence = await checkSubtitleAlignment(track, session, controller.signal, segmented);
+        if (controller.signal.aborted || subtitleChoice.current !== choice || evidence.status === 'mismatch') return;
+      }
       setSubtitle(track);
       rememberSubtitle(session.episodeId, track, undefined, quiet);
       if (!quiet) rememberSubtitlesOff(session.mediaId, false);
@@ -483,7 +563,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     } finally {
       if (applyAbort.current === controller) setOnline(state => ({ ...state, applying: undefined }));
     }
-  }, [session]);
+  }, [session,settings?.experimentalSubtitleSync,manualOffset,segmented]);
 
   useEffect(() => {
     // Translations belong to the episode, not the playback session, so they survive audio/stream switches.
@@ -497,7 +577,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     if (!session || !settings) return;
     const settle = () => setOnlineSettled(session.sessionId);
     if (session.mediaType !== "anime" || !settings.autoFetchSubtitles || settings.defaultSubtitleLang === "off") return settle();
-    if (subtitleChoice.current || subtitlesOffForTitle(session.mediaId)) return settle();
+    if (subtitleChoice.current || subtitlesOffForTitle(session.mediaId,session.subtitleMemory)) return settle();
     if (session.subtitles.some(isKorean) || (settings.skipSubtitleSearchWithSiteTrack !== false && hasUnlabelledSiteSubtitle(session.subtitles))) return settle();
     let cancelled = false;
     const choice = subtitleChoice.current;
@@ -510,7 +590,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
 
   /* ---------- AI translation ---------- */
   const translationConfig = useTranslationConfig().data;
-  const translationEnabled = Boolean(translationConfig?.configured && translationConfig.enabled);
+  const translationEnabled = canTranslate && Boolean(translationConfig?.configured && translationConfig.enabled);
   useEffect(() => {
     const element = video.current;
     if (!session || session.live || !owner || !viewingProfile || !prefs.showResumeScene || !element) return;
@@ -519,7 +599,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     return () => { frames.stop(); sampler.current = null; };
   }, [session, owner, viewingProfile, prefs.showResumeScene]);
 
-  const admin = useMe().data?.role === "admin";
+  const admin = account?.role === "admin";
   // Choice counter when a translation started; null for a job resumed from an earlier visit, -1 once the viewer moved on.
   const translationChoice = useRef<number | null>(null);
   // The live revision on screen (its translated cue times) and a newer one waiting for a quiet moment.
@@ -554,7 +634,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     }
     const startedAt = translationChoice.current;
     // Apply only if the viewer has not picked another subtitle (or turned them off) since the translation started.
-    const untouched = startedAt === -1 ? false : startedAt !== null ? subtitleChoice.current === startedAt : subtitleChoice.current === 0 && !(session && subtitlesOffForTitle(session.mediaId));
+    const untouched = startedAt === -1 ? false : startedAt !== null ? subtitleChoice.current === startedAt : subtitleChoice.current === 0 && !(session && subtitlesOffForTitle(session.mediaId,session.subtitleMemory));
     if (untouched && (job.state === "running" || job.state === "queued" || final)) {
       liveShown.current = { id: track.id, ranges: job.translatedRanges };
       pendingRevision.current = null;
@@ -618,7 +698,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     ready: Boolean(session && !session.live && settings && translationConfig && savedLoaded && onlineSettled === session.sessionId),
     // No separate track can mean burned-in subtitles; this guard also prevents a Jimaku offer/search.
     // Manual translation remains available through TranslationView.
-    skip: !settings || settings.defaultSubtitleLang !== "ko" || Boolean(session && subtitlesOffForTitle(session.mediaId))
+    skip: !settings || settings.defaultSubtitleLang !== "ko" || Boolean(session && subtitlesOffForTitle(session.mediaId,session.subtitleMemory))
       || (settings.skipSubtitleSearchWithSiteTrack !== false && hasUnlabelledSiteSubtitle(ownTracks))
       || (settings.skipTranslationWithoutSubtitles !== false && ownTracks.length === 0),
     hasKorean: ownTracks.some(isKorean) || Boolean(subtitle && isKorean(subtitle)),
@@ -651,7 +731,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const translatingHere = showingLive && !live && untranslatedGap(liveJob!.translatedRanges, time, total);
 
   const chooseSubtitle = (track: SubtitleTrack | null) => {
-    if (track?.source === "upload") cacheSelectedUpload(track);
+    if (track?.source === "upload") cacheSelectedUpload(track, episodeId);
     if (session) { rememberSubtitlesOff(session.mediaId, !track); rememberSubtitle(session.episodeId, track); }
     subtitleChoice.current++;
     applyAbort.current?.abort();
@@ -666,8 +746,18 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     if (!track && autoJob) { void cancelTranslation(); setNotice("자막을 꺼서 자동 번역을 멈췄어요"); }
   };
 
-  const addSubtitleFiles = async (files: File[]) => {
-    if (!files.length) return;
+  const exportSelected = async (track: SubtitleTrack) => {
+    try {
+      const url = new URL(track.url,location.href);
+      if (url.protocol !== 'blob:' || url.origin !== location.origin) throw new Error();
+      const response = await fetch(url);
+      if (!response.ok) throw new Error();
+      const blob = await response.blob();
+      if (viewingProfile === currentProfileId()) saveSubtitleBlob(blob, titleLine.join(' · ') + ' · ' + track.label, track.format);
+    } catch { setNotice({text:'자막 파일을 내보내지 못했어요.'}); }
+  };
+  const addSubtitleFiles = async (files: File[], open = true): Promise<boolean> => {
+    if (!files.length) return false;
     const choice = ++subtitleChoice.current;
     uploadAbort.current?.abort();
     applyAbort.current?.abort();
@@ -686,10 +776,12 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       setExtraSubs(list => [...list, ...tracks]);
       if (tracks.length === 1 && subtitleChoice.current === choice) chooseSubtitle(tracks[0]);
       else setNotice('가져온 자막 중 사용할 파일을 선택해 주세요.');
-      setPanel('subs');
+      if (open) setPanel('subs');
+      return tracks.length > 0;
     } catch (error) {
       tracks.forEach(track => URL.revokeObjectURL(track.url));
       if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : '자막 파일을 읽지 못했어요.');
+      return false;
     } finally { if (uploadAbort.current === controller) setImporting(false); }
   };
 
@@ -698,21 +790,15 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
     const timer = setTimeout(() => setNotice(null), 6000);
     return () => clearTimeout(timer);
   }, [notice]);
-  const nudgeSubs = (delta: number) => {
-    const next = Math.round((subOffset + delta) * 10) / 10;
-    setSubOffset(next); subOffsetRef.current = next;
-    subs.current?.setOffset(next);
-    if (session) rememberSubtitleOffset(episodeId, next);
-    return next;
+  const saveManualOffset = (value?: number) => {
+    setManualOffset(value);
+    setOffsetSaveFailed(!rememberSubtitleOffset(episodeId, value));
   };
-  // Timing belongs to this episode and device, never to the next release.
-  useEffect(() => {
-    if (!session) return;
-    const saved = carry?.offset ?? subtitleOffsetForEpisode(episodeId);
-    subOffsetRef.current = saved; setSubOffset(saved);
-    subs.current?.setOffset(saved);
-  }, [session?.mediaId]); // eslint-disable-line react-hooks/exhaustive-deps
-
+  const nudgeSubs = (delta: number) => {
+    const value = Math.max(-600, Math.min(600, Math.round((subOffset + delta) * 10) / 10));
+    saveManualOffset(value);
+    return value;
+  };
   useEffect(() => {
     if (!resumeChip) return;
     const timer = setTimeout(() => setResumeChip(false), 5000);
@@ -842,7 +928,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   // a catalogue estimate, or reuse the previous stream's decoded duration.
   const markerDuration = Math.round(duration);
   // Local, source and saved playback all ask for markers bound to this playback session.
-  const remoteSkip = Boolean(session && !live && session.mediaType === 'anime');
+  const remoteSkip = Boolean(session && !live && (session.mediaType === 'anime' || settings && settings.generalSkipEnabled !== false));
   const markerRequest = remoteSkip && markerDuration >= 60 && Number.isFinite(markerDuration);
   useEffect(() => {
     setSkipStatus('idle');
@@ -1267,17 +1353,31 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
   const muteLabel = shortcutLabel('mute', silent ? '소리 켜기' : '음소거');
   const VolumeIcon = silent ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
   const error = sessionError ?? fatal;
+  const pluginPlayer = {
+    episodeId, title: titleLine.join(' · '), getTime: () => video.current?.currentTime || 0,
+    onImport: (files: File[]) => addSubtitleFiles(files, false),
+    control: async (action: string, seconds?: number) => {
+      const v = video.current;
+      if (!v || !session) throw new Error('재생을 준비하는 중이에요.');
+      if (action === 'play') await v.play();
+      else if (action === 'pause') v.pause();
+      else if (action === 'seek' && !live && Number.isFinite(v.duration) && typeof seconds === 'number' && Number.isFinite(seconds))
+        seekTo(Math.max(0, Math.min(v.duration, seconds)));
+      else throw new Error('지원하지 않는 재생 조작이에요.');
+    }
+  };
 
   return (
     <div
       ref={root}
       className={cx("player", chrome ? "is-chrome" : "is-idle", playing && "is-playing", fill && "is-fill", !originalSubAppearance && "cue-custom", `cue-${subSize}`, `cue-bg-${subBackground}`)}
-      style={{ "--video-height": videoHeight ? `${videoHeight}px` : undefined, "--subtitle-font-size": subScale ? `max(10px, calc(${videoHeight || 360}px * .046 * ${subScale / 100}))` : undefined } as React.CSSProperties}
+      style={{ "--player-fill-scale": fillScale, "--video-height": videoHeight ? `${videoHeight}px` : undefined, "--subtitle-font-size": subScale ? `max(10px, calc(${videoHeight || 360}px * .046 * ${subScale / 100}))` : undefined } as React.CSSProperties}
       onPointerDownCapture={onPlayerPointerDown}
       onPointerMove={event => { if (event.pointerType !== "touch") { poke(); cancelNextCountdown(); } }}
       onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
       onDrop={event => { if (event.dataTransfer.files.length) { event.preventDefault(); void addSubtitleFiles(Array.from(event.dataTransfer.files)); } }}
     >
+      {session && <PluginScripts player={pluginPlayer} />}
       <input ref={subtitleInput} type="file" accept={SUBTITLE_FILES} multiple hidden aria-label="자막 파일 선택" onChange={event => { void addSubtitleFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
       <video
         ref={video}
@@ -1367,7 +1467,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
           <Captions size={18} /><span>{typeof notice === "string" ? notice : notice.text}</span>
           {typeof notice === "string"
             ? <button onClick={() => { setNotice(null); setPanel("subs"); }}>변경</button>
-            : <button onClick={() => { setNotice(null); notice.action.run(); }}>{notice.action.label}</button>}
+            : notice.action && <button onClick={() => { setNotice(null); notice.action?.run(); }}>{notice.action.label}</button>}
         </div>
       )}
 
@@ -1399,6 +1499,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
       {showEnd && (
         <div className="player-end">
           <b>{session?.next ? "다음 화를 볼까요?" : "모두 보셨습니다"}</b>
+          {session && !session.next && <EndRecommendation mediaId={session.mediaId} />}
           <div className="hero-actions">
             {session?.next ? <Button variant="primary" size="l" icon={<Play size={20} fill="currentColor" />} onClick={goNext}>다음 화 재생</Button>
               : <Button variant="primary" size="l" icon={<RotateCcw size={20} />} onClick={() => { seekTo(0); void video.current?.play(); }}>다시 보기</Button>}
@@ -1430,7 +1531,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
         const off = sameEpisode && subtitlePreference(episodeId) === null;
         if (transferable || off) {
           rememberSubtitle(id, transferable ? subtitle : null, subtitlePreference(episodeId)?.episodeId ?? episodeId);
-          onCarry({ episodeId: id, track: transferable ? subtitle : null, offset: subOffset });
+          onCarry({ episodeId: id, track: transferable ? subtitle : null, offset: manualOffset });
         } else onCarry(null);
         navigate(`/watch/${encodeURIComponent(id)}?t=${Math.max(0,Math.floor(at))}`);
       }}/>}
@@ -1464,6 +1565,17 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
             <span className="player-time">{live ? <b className="live-label">● LIVE</b> : <>{clock(shown)} <span>/ {clock(total)}</span></>}</span>
           </div>
           <div className="controls-right">
+            {session && <CastButton key={session.sessionId} session={session} video={video} subtitle={renderTrack} offset={renderOffset}
+              onProgress={value => { castProgress.current = value; setCasting(!!value); }}
+              onAirPlay={async target => {
+                const v = video.current;
+                if (!v) return;
+                const position = v.currentTime, playing = !v.paused;
+                engine.current?.destroy();
+                engine.current = await attach(v, session, position, message => setNotice({text: message}), defaultHeightRef.current, !!target);
+                setAirplayMedia(target);
+                if (playing) await v.play().catch(() => {});
+              }} />}
             {session?.next && <button className="icon-btn icon-btn-l" aria-label={shortcutLabel('nextEpisode', '다음 화')} title={shortcutLabel('nextEpisode', '다음 화')} onClick={goNext}><SkipForward size={26} /></button>}
             {episodes.length > 1 && <button className={cx("icon-btn icon-btn-l", panel === "episodes" && "is-active")} aria-label="회차 목록" title="회차 목록" onClick={() => setPanel(panel === "episodes" ? null : "episodes")}><ListVideo size={26} /></button>}
             {session && (
@@ -1502,6 +1614,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
               <section className="panel-col">
                 <h3>자막</h3>
                 <button className={cx("opt", !subtitle && "is-active")} onClick={() => chooseSubtitle(null)}><Check size={18} className="opt-check" /><span>끄기</span></button>
+                {subtitle?.url.startsWith('blob:') && <button className="opt opt-action" onClick={() => void exportSelected(subtitle)}>선택한 자막 내보내기</button>}
                 {allSubs.map(track => (
                   <button key={track.id} className={cx("opt", subtitle?.id === track.id && "is-active")} onClick={() => chooseSubtitle(track)}>
                     <Check size={18} className="opt-check" />
@@ -1510,9 +1623,9 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
                       : <><span>{trackName(track)}</span>{track.format === "ass" && <small>ASS</small>}</>}
                   </button>
                 ))}
-                <button className="opt opt-action" disabled={importing} onClick={() => subtitleInput.current?.click()}>{importing ? <Spinner size={18} /> : <FileUp size={18} />}<span>{importing ? '자막을 읽는 중…' : '자막 파일 선택'}<small>파일을 끌어 놓아도 돼요 · 이 기기에서만 사용</small></span></button>
-                <TranslationEntry config={translationConfig} admin={admin} state={translation.state} tracks={allSubs} onOpen={() => { autopilot.hide(); setSubsView("translate"); }} />
-                <div className="online-subs">
+                {canAddSubtitles && <button className="opt opt-action" disabled={importing} onClick={() => subtitleInput.current?.click()}>{importing ? <Spinner size={18} /> : <FileUp size={18} />}<span>{importing ? '자막을 읽는 중…' : '자막 파일 선택'}<small>파일을 끌어 놓아도 돼요 · 이 기기에서만 사용</small></span></button>}
+                {canTranslate && <TranslationEntry config={translationConfig} admin={admin} state={translation.state} tracks={allSubs} onOpen={() => { autopilot.hide(); setSubsView("translate"); }} />}
+                {canAddSubtitles && <div className="online-subs">
                   {online.status === "idle" && (
                     <button className="opt opt-action" onClick={() => void searchOnline(undefined, true)}><CloudDownload size={18} /><span>온라인에서 한국어 자막 찾기</span></button>
                   )}
@@ -1554,7 +1667,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
                       })}
                     </>
                   )}
-                </div>
+                </div>}
               </section>
             </div>
           )}
@@ -1569,17 +1682,9 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
           )}
           {panel === "subs" && subsView === "style" && (
             <div className="panel-body panel-form">
-              <div className="pf-block">
-                <span className="pf-label">싱크</span>
-                <div className="sync-row">
-                  <button className="seg-btn" aria-label="-0.5" onClick={() => nudgeSubs(-0.5)}>−0.5</button>
-                  <button className="seg-btn" aria-label="-0.1" onClick={() => nudgeSubs(-0.1)}>−0.1</button>
-                  <button className={cx("sync-value", subOffset !== 0 && "is-shifted")} onClick={() => nudgeSubs(-subOffset)} title="초기화">{subOffset > 0 ? "+" : ""}{subOffset.toFixed(1)}초</button>
-                  <button className="seg-btn" aria-label="+0.1" onClick={() => nudgeSubs(0.1)}>+0.1</button>
-                  <button className="seg-btn" aria-label="+0.5" onClick={() => nudgeSubs(0.5)}>+0.5</button>
-                </div>
-                <p className="panel-note">자막이 늦게 나오면 −, 빨리 나오면 +. 이 영상과 기기에만 저장돼요.</p>
-              </div>
+              <SubtitleSyncControls offset={subOffset} manual={manualOffset !== undefined}
+                automatic={!!(settings?.experimentalSubtitleSync && session && subtitle && subtitleAlignmentReference(subtitle,session))}
+                onNudge={nudgeSubs} onRestore={() => saveManualOffset()} saveFailed={offsetSaveFailed} onRetry={() => saveManualOffset(manualOffset)} />
               <div className="pf-block">
                 <span className="pf-label">모양</span>
                 {settings && <SubtitleStyleControls variant="player" format={subtitle?.format} settings={settings} save={patch => void saveSettings(patch).catch(() => setNotice('자막 설정을 저장하지 못했어요. 다시 시도해 주세요.'))} />}
@@ -1612,6 +1717,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
           )}
           {panel === "settings" && (
             <div className="panel-body panel-form">
+              <PluginTools {...pluginPlayer} />
               <div className="pf-block">
                 <span className="pf-label">재생 속도</span>
                 <div className="seg seg-fill" role="group" aria-label="재생 속도" style={{ "--choice-count": SPEEDS.length } as React.CSSProperties}>
@@ -1620,6 +1726,7 @@ function WatchPlayer({ episodeId, speed, onSpeed, fullscreenHost, pip: documentP
                   ))}
                 </div>
               </div>
+              {prefs.experimentalAnime4k && <Anime4kStatusNote status={animeStatus} />}
               <QualityControl levels={levels} level={level} onLevel={index => { engine.current?.setLevel(index); setLevel(index); }}
                 streams={session.streams} streamId={session.streamId} onStream={switchServer}
                 playingHeight={playingHeight} transcode={session.mode === "transcode"} />

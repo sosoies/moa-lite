@@ -14,6 +14,7 @@ export interface Page<T> { items: T[]; page: number; hasNextPage: boolean; total
 /* ---------- Profiles ---------- */
 
 export interface Profile {
+  hasPin?: boolean;
   avatar?: string | null;
   id: string;
   name: string;
@@ -159,14 +160,15 @@ export interface MediaDetail extends MediaCard {
   people?: Person[];
   /** YouTube video key. */
   trailer?: string;
+  trailers?: string[];
   similar?: MetadataCandidate[];
   /** Current metadata link. Absent when metadata is not configured. */
   metadata?: MetadataLink;
 }
 
 export type MetadataKind = "tv" | "movie";
-export interface Person { name: string; role?: string; photo?: string }
-export interface MetadataCandidate { kind: MetadataKind; id: number; title: string; originalTitle?: string; year?: number; poster?: string; overview?: string; seasons?: number }
+export interface Person { identity?: {provider: string; id: string}; name: string; role?: string; photo?: string }
+export interface MetadataCandidate { kind: MetadataKind; id: number; title: string; originalTitle?: string; year?: number; poster?: string; overview?: string; seasons?: number; genreIds?: number[] }
 export interface MetadataLink { status: "auto" | "manual" | "none" | "off" | "pending"; kind?: MetadataKind; id?: number; season?: number; title?: string }
 // GET   /api/metadata/status -> { tmdb: boolean }
 // GET   /api/media/:id/metadata/search?q= -> MetadataCandidate[]
@@ -225,6 +227,8 @@ export interface ClientCapabilities {
 }
 
 export interface SubtitleTrack {
+  /** Original public VTT resource that a receiver can fetch without tab state. */
+  receiverUrl?: string;
   /** Opaque episode choice, independent of a temporary URL or provider list index. */
   choiceId?: string;
   id: string;
@@ -300,8 +304,11 @@ export function preferredResolutionIndex(heights: readonly (number | undefined)[
     ?? known.find(item => item.height === known.at(-1)?.height)?.index;
 }
 
+export type BrowserEdlStream = {type?: 'video' | 'audio'; label?: string; segments: Array<{url: string; start: number; length?: number}>};
 export interface PlaybackSession {
+  edl?: {kind: 'hls' | 'fragments' | 'separate'; streams: BrowserEdlStream[]};
   subtitleChoiceId?: string;
+  subtitleMemory?: {cutoff: number; cleared: number};
   /** Captured before source extraction, for progress saves from this playback. */
   continueVisibility?: { token: string | null; startPosition: number };
   /** moa-lite fetches media directly; a connector may apply temporary tab rules. */
@@ -343,8 +350,8 @@ export interface PlaybackSession {
     creditsStart?: number;
     /** End of the ending song; content after it (post-credits scene) is still part of the episode. */
     creditsEnd?: number;
-    source?: "manual" | "fingerprint" | "aniskip";
-    provenance?: { intro?: "manual" | "fingerprint" | "aniskip"; credits?: "manual" | "fingerprint" | "aniskip" };
+    source?: "manual" | "fingerprint" | "aniskip" | "theintrodb";
+    provenance?: { intro?: "manual" | "fingerprint" | "aniskip" | "theintrodb"; credits?: "manual" | "fingerprint" | "aniskip" | "theintrodb" };
   };
   /** Font URLs for ASS rendering (attachments in MKV). */
   fonts?: string[];
@@ -414,6 +421,9 @@ export interface NavigationTab {
 }
 
 export interface Settings {
+  generalSkipEnabled?: boolean;
+  recommendationsEnabled?: boolean;
+  anilistRecommendationsEnabled?: boolean;
   /** Per-profile navigation. Omitted uses source-based defaults. */
   navigation?: NavigationTab[];
   /** Show one history entry per title. Does not merge stored episode records. */
@@ -426,6 +436,12 @@ export interface Settings {
   defaultSubtitleLang: string;
   subtitleSize: "small" | "medium" | "large" | "xlarge";
   subtitleScale?: number | null;
+  subtitleMemoryDays?: number;
+  subtitleMemoryClearedAt?: number;
+  subtitleStep?: 1 | 5 | 10;
+  subtitlePreserveAss?: boolean;
+  experimentalSubtitleSync?: boolean;
+  experimentalSegmentedSubtitleSync?: boolean;
   subtitleBackground?: "original" | "none" | "soft" | "solid";
   subtitleShadow?: number | null;
   subtitleOutline?: number | null;
@@ -485,7 +501,9 @@ export interface BrowseSelection { revision: string; filters: FilterChange[] }
 export interface TitleGroup { id: string; manual: boolean; members: MediaCard[] }
 
 /* ---------- Accounts (auth service: /__moa/api) ---------- */
-export interface Account { id: string; username: string; role: 'admin' | 'member' }
+export const ACCOUNT_PERMISSIONS = ['video.watch', 'subtitles.add', 'subtitles.translate'] as const;
+export type AccountPermission = typeof ACCOUNT_PERMISSIONS[number];
+export interface Account { id: string; username: string; role: 'admin' | 'member'; permissions?: AccountPermission[] }
 export interface Invite {
   id: string; code: string; url: string; label: string; maxUses: number | null; uses: number;
   expiresAt: string | null; revoked: boolean; createdAt: string;
@@ -508,7 +526,7 @@ export interface DefaultNavigation { navigation: NavigationTab[] | null }
 export type DefaultNavigationUpdate = DefaultNavigation | { fromProfile: true };
 
 /* ---------- Gemini subtitle translation ---------- */
-export interface TranslationConfig { configured: boolean; enabled: boolean; model: string; batchSize: number; requestIntervalMs: number; retryCount: number; keys: { id: string; label: string }[] }
+export interface TranslationConfig { provider: "gemini" | "openai"; baseUrl: string; configured: boolean; enabled: boolean; model: string; batchSize: number; requestIntervalMs: number; retryCount: number; keys: { id: string; label: string; test?: { ok: boolean; error?: string } }[] }
 export interface TranslationJob {
   revision: number;
   partial: boolean;
@@ -526,9 +544,88 @@ export interface JimakuSearch {
 
 export type { RemoteAccessMode, RemoteAccessState, RemoteAccessConfig, RemoteAccessConfigure, RemoteAccessStatus } from './remote-access.js';
 
-export type DeviceSettings = Pick<Settings, 'subtitleSize' | 'subtitleScale' | 'subtitleBackground' | 'subtitleShadow' | 'subtitleOutline' | 'subtitleHeight' | 'subtitlePadding'> & {
+export type DeviceSettings = Pick<Settings, 'subtitleSize' | 'subtitleScale' | 'subtitleBackground' | 'subtitleShadow' | 'subtitleOutline' | 'subtitleHeight' | 'subtitlePadding' | 'subtitlePreserveAss' | 'subtitleStep'> & {
+  experimentalAnime4k: boolean;
   playerShortcuts: PlayerShortcuts; holdSpeed: 1.25 | 1.5 | 2 | 2.5 | 3;
   seekPreview: boolean; showResumeScene: boolean;
   fullscreenOnPlay: boolean; autoSkip: boolean; seekStep: 5 | 10 | 15 | 30; videoFill: boolean; seasonSwitcher: boolean; titleGrouping: boolean;
 };
-export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = { seekPreview: false, showResumeScene: false, playerShortcuts: DEFAULT_PLAYER_SHORTCUTS, holdSpeed: 2, fullscreenOnPlay: true, autoSkip: false, seekStep: 10, videoFill: false, seasonSwitcher: true, titleGrouping: true, subtitleSize: 'medium', subtitleScale: null, subtitleBackground: 'original', subtitleShadow: null, subtitleOutline: null, subtitleHeight: 0, subtitlePadding: 6 };
+export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = { experimentalAnime4k: false, subtitlePreserveAss: false, subtitleStep: 5, seekPreview: false, showResumeScene: false, playerShortcuts: DEFAULT_PLAYER_SHORTCUTS, holdSpeed: 2, fullscreenOnPlay: true, autoSkip: false, seekStep: 10, videoFill: false, seasonSwitcher: true, titleGrouping: true, subtitleSize: 'medium', subtitleScale: null, subtitleBackground: 'original', subtitleShadow: null, subtitleOutline: null, subtitleHeight: 0, subtitlePadding: 6 };
+
+export interface RecommendationItem extends MetadataCandidate {
+  key: string;
+  reason: string;
+  href: string;
+}
+export interface RecommendationsResponse {
+  refreshAfterMs?: number;
+  items: RecommendationItem[];
+  status: 'ready' | 'disabled' | 'unconfigured' | 'insufficient-history';
+}
+export interface HistoryQuery { cursor?: string; limit?: number; since?: string }
+export interface HistoryRecord { mediaId:string;episodeId:string;title:string;episodeTitle:string;season:number;episode:number;position:number;duration:number;completed:boolean;updatedAt:string;tmdb?:{kind:'tv'|'movie';id:number} }
+export interface HistoryPage { revision:string;items:HistoryRecord[];nextCursor:string|null }
+export interface WatchlistQuery { cursor?: string; limit?: number; since?: string }
+export interface WatchlistRecord { mediaId: string; title: string; type: MediaType; addedAt: string; tmdb?: { kind: 'tv' | 'movie'; id: number } }
+export interface WatchlistPage { revision: string; items: WatchlistRecord[]; nextCursor: string | null }
+/** Fixed provider query; no arbitrary URLs or API credentials cross the plugin boundary. */
+export interface TrendingQuery { kind: 'movie' | 'tv'; window: 'day' | 'week' }
+/** External identity is the tuple (provider, kind, id); id is opaque, never a MOA media ID. */
+export interface DiscoveryItem {
+  provider: string;
+  kind: 'movie' | 'tv';
+  id: string;
+  title: string;
+  originalTitle?: string;
+  year?: number;
+  poster?: string;
+  overview?: string;
+}
+export interface TrendingResponse {
+  provider: string;
+  status: 'ready' | 'unconfigured' | 'restricted' | 'unavailable';
+  items: DiscoveryItem[];
+  updatedAt: string | null;
+  stale: boolean;
+}
+
+/** Provider identities are opaque and scoped by provider, kind and id. */
+export interface LinkedPluginTitle {
+  mediaId: string; provider: string; kind: 'movie' | 'tv'; id: string; name: string; scope: 'movie' | 'series';
+}
+export interface PersonCredit { provider: string; id: string; name: string; photo?: string; roles: string[] }
+export interface TitlePeople { cast: PersonCredit[]; crew: PersonCredit[]; truncated: boolean }
+export type PeopleStatus = 'ready' | 'unlinked' | 'unconfigured' | 'restricted' | 'unavailable';
+export interface TitlePeopleResponse extends TitlePeople {
+  provider: string; status: PeopleStatus; title: LinkedPluginTitle | null;
+}
+export interface TitleMetadata {
+  title: string; originalTitle?: string; overview?: string; genres: string[];
+  year?: number; runtime?: number; rating?: number; certification?: string; poster?: string; backdrop?: string;
+}
+export interface TitleMetadataResponse {
+  provider: string; status: PeopleStatus; title: LinkedPluginTitle | null; details: TitleMetadata | null;
+}
+export interface MetadataLookupQuery { title: string; type?: MediaType }
+export interface MetadataLookupResponse {
+  provider: string; status: Exclude<PeopleStatus, 'unlinked'>; mediaId?: string; poster?: string;
+}
+export interface PersonWorksResponse {
+  provider: string; status: PeopleStatus; title: LinkedPluginTitle | null;
+  person: PersonCredit | null; items: DiscoveryItem[]; truncated: boolean;
+}
+
+export interface ScheduleQuery {kind:'movie'|'tv';date:string}
+export interface ScheduleItem {id:string;title:string;date:string;time:string|null;detail:string}
+export interface ScheduleResponse {provider:'tmdb'|'tvmaze';date:string;status:'ready'|'restricted'|'unconfigured'|'unavailable';items:ScheduleItem[];truncated:boolean}
+
+export interface WatchlistNewsEvent {mediaId:string;title:string;date:string;kind:'release'|'episode';detail:string}
+export interface WatchlistNews {provider:'tmdb';status:'ready'|'restricted'|'unconfigured'|'unavailable';from:string;through:string;items:WatchlistNewsEvent[];unlinked:number;checked:number;truncated:boolean}
+export interface BoxOfficeResponse {provider:'kobis';period:'day'|'week';from:string;through:string;status:'ready'|'restricted'|'unconfigured'|'unavailable';items:Array<{id:string;title:string;rank:number;audience:number;totalAudience:number;change:number|null;isNew:boolean}>}
+/** Reviews are public provider data; article snippets are not verified viewer ratings. */
+export type ReviewProvider = 'tmdb' | 'anilist';
+export interface ReviewCandidate { id:string; title:string; alternative:string; year:number|null; format:string; }
+export interface ReviewItem { title:string; excerpt:string; author:string; date:string; url:string; kind:'article'|'review'; language:'unknown'|'en'; }
+export interface ReviewResponse { mediaId:string; provider:ReviewProvider; status:'ready'|'select'|'unconfigured'|'unlinked'|'restricted'|'unavailable'; query:string; items:ReviewItem[]; candidates:ReviewCandidate[]; }
+
+export * from './website-plugins.js';

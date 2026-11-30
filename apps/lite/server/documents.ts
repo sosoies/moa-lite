@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
+export type DocumentChange = {key: string; revision: number; write?: {value: unknown} | {delete: true}};
 export interface DocumentStore {
+  transact?(changes: DocumentChange[]): Promise<boolean>;
   get(key: string): Promise<{ revision: number; value: any }>;
   compareSet(key: string, revision: number, value: any, ttlSeconds?: number): Promise<boolean>;
   rate(key: string, limit: number, seconds: number): Promise<boolean>;
@@ -8,6 +10,22 @@ export interface DocumentStore {
 const cas = `local old=redis.call('GET',KEYS[1]); local rev=0; if old then rev=cjson.decode(old).revision end
 if rev~=tonumber(ARGV[1]) then return 0 end
 redis.call('SET',KEYS[1],ARGV[2]); if tonumber(ARGV[3])>0 then redis.call('EXPIRE',KEYS[1],ARGV[3]) end; return 1`;
+function encode(revision: number, value: unknown) {
+    let data = JSON.stringify({ revision: revision + 1, value });
+    if (Buffer.byteLength(data) > 3 * 1024 * 1024) throw new Error('storage-limit');
+    if (Buffer.byteLength(data) > 4096) {
+      const compressed = JSON.stringify({ revision: revision + 1, compression: 'gzip', value: gzipSync(JSON.stringify(value), { level: 1 }).toString('base64') });
+      if (compressed.length < data.length) data = compressed;
+    }
+    return data;
+}
+const transaction = `for i,key in ipairs(KEYS) do
+  local old=redis.call('GET',key); local rev=0; if old then rev=cjson.decode(old).revision end
+  if rev~=tonumber(ARGV[i*2-1]) then return 0 end
+end
+for i,key in ipairs(KEYS) do
+  local value=ARGV[i*2]; if value=='DEL' then redis.call('DEL',key) elseif value~='' then redis.call('SET',key,value) end
+end; return 1`;
 const rate = `local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[2]) end; return n<=tonumber(ARGV[1]) and 1 or 0`;
 // Each get validates on Redis; the application auth cache can skip get for up to 30 seconds.
 const readCached = `local cached=redis.call('GET',KEYS[1]); if not cached then return '' end
@@ -38,14 +56,15 @@ export class RedisDocuments implements DocumentStore {
   }
   private forget(key: string) { this.cacheBytes -= this.cache.get(key)?.bytes ?? 0; this.cache.delete(key); }
   async compareSet(key: string, revision: number, value: any, ttlSeconds = 0) {
-    let data = JSON.stringify({ revision: revision + 1, value });
-    if (Buffer.byteLength(data) > 3 * 1024 * 1024) throw new Error('storage-limit');
-    if (Buffer.byteLength(data) > 4096) {
-      const compressed = JSON.stringify({ revision: revision + 1, compression: 'gzip', value: gzipSync(JSON.stringify(value), { level: 1 }).toString('base64') });
-      if (compressed.length < data.length) data = compressed;
-    }
+    const data = encode(revision,value);
     const saved = await this.call(['EVAL', cas, 1, `${this.namespace}:${key}`, revision, data, ttlSeconds]) === 1;
     this.forget(key); return saved;
+  }
+  async transact(changes: DocumentChange[]) {
+    const result = await this.call(['EVAL', transaction, changes.length, ...changes.map(c => this.namespace + ':' + c.key),
+      ...changes.flatMap(c => [c.revision, !c.write ? '' : 'delete' in c.write ? 'DEL' : encode(c.revision,c.write.value)])]);
+    for (const c of changes) if (c.write) this.forget(c.key);
+    return result === 1;
   }
   async rate(key: string, limit: number, seconds: number) { return await this.call(['EVAL', rate, 1, `${this.namespace}:rate:${key}`, limit, seconds]) === 1; }
 }
@@ -58,6 +77,17 @@ export class MemoryDocuments implements DocumentStore {
     const old = this.rows.get(key);
     if ((old && old.expires > Date.now() ? old.revision : 0) !== revision) return false;
     this.rows.set(key, { revision: revision + 1, value: structuredClone(value), expires: ttlSeconds ? Date.now() + ttlSeconds * 1000 : Infinity }); return true;
+  }
+  async transact(changes: DocumentChange[]) {
+    for (const c of changes) {
+      const old = this.rows.get(c.key);
+      if ((old && old.expires > Date.now() ? old.revision : 0) !== c.revision) return false;
+    }
+    for (const c of changes) if (c.write) {
+      if ('delete' in c.write) this.rows.delete(c.key);
+      else this.rows.set(c.key,{revision:c.revision+1,value:structuredClone(c.write.value),expires:Infinity});
+    }
+    return true;
   }
   async rate(key: string, limit: number, seconds: number) {
     const old = this.rates.get(key), row = old && old.expires > Date.now() ? old : { count: 0, expires: Date.now() + seconds * 1000 };

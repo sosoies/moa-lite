@@ -1,3 +1,4 @@
+import { SourceBatchControls } from "../components/SourceBatchControls";
 import { SourceFilters, useSourceFilters } from '../components/SourceFilters';
 import { sourcePage, parseSelection } from '../lib/source-browse';
 import { useEffect, useState } from 'react';
@@ -128,6 +129,8 @@ export function SourcesPage() {
   const [filter,setFilter] = useState<SourceFilter>('all');
   const [q,setQ] = useState('');
   const [bulk,setBulk] = useState(false);
+  const [selected,setSelected] = useState<string[]>([]);
+  const [removeSelected,setRemoveSelected] = useState(false);
   const counts = { all: list.length, on: list.filter(s => s.enabled).length, off: list.filter(s => s.installed && !s.enabled).length, available: list.filter(s => !s.installed).length };
   const term = q.trim().toLowerCase();
   const shown = list.filter(s => FILTERS[filter].test(s) && (!term || s.name.toLowerCase().includes(term) || s.repository.toLowerCase().includes(term)));
@@ -143,7 +146,11 @@ export function SourcesPage() {
       <label className="source-find"><Search size={16} aria-hidden="true"/><input value={q} placeholder="소스 이름 검색" aria-label="소스 이름 검색" onChange={e => setQ(e.target.value)}/>{q && <button type="button" aria-label="지우기" onClick={() => setQ('')}><X size={14}/></button>}</label>
     </div>}
     {filter === 'off' && off.length > 0 && <div className="source-bulk"><span>꺼진 소스 <b>{off.length}개</b>를 한 번에 정리할 수 있어요.</span><Button variant="ghost" className="btn-danger" icon={<Trash2 size={16}/>} onClick={() => setBulk(true)}>모두 삭제</Button></div>}
-    {shown.map(source => <SourceEntry key={source.id} source={source} duplicateName={duplicates.has(sameName(source.name))}/>)}
+    {list.some(s=>s.installed) && <SourceBatchControls sources={list.filter(s=>s.installed && selected.includes(s.id))} select={setSelected} onRemove={()=>setRemoveSelected(true)}/>}
+    {shown.map(source => <div key={source.id}>
+      {source.installed && <label className="source-select"><input type="checkbox" checked={selected.includes(source.id)} onChange={e=>setSelected(old=>e.target.checked?[...old,source.id]:old.filter(id=>id!==source.id))}/>{source.name} 선택</label>}
+      <SourceEntry source={source} duplicateName={duplicates.has(sameName(source.name))}/></div>)}
+    {removeSelected && <RemoveSourcesSheet sources={list.filter(s=>s.installed && selected.includes(s.id))} onClose={()=>setRemoveSelected(false)}/>}
     {sources.isSuccess && list.length > 0 && !shown.length && <EmptyState title={term ? `'${q.trim()}'에 맞는 소스가 없어요` : `${FILTERS[filter].label} 소스가 없어요`}/>}
     {bulk && <RemoveSourcesSheet sources={off} onClose={() => setBulk(false)}/>}
   </div>;

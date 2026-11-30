@@ -120,6 +120,7 @@ export class Translations {
   }
   config(): TranslationConfig {
     return {
+      provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
       configured: !!this.secret.apiKeys.length,
       enabled: this.secret.enabled,
       model: this.secret.model,

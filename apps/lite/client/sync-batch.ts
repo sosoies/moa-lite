@@ -5,6 +5,7 @@ interface Batch {
   accountId: string;
   since: number;
   sharedRevision: number;
+  sourceRevision?:number;
   restoreCatalog: boolean;
   changes: SyncChange[];
 }
@@ -12,13 +13,14 @@ interface Batch {
 const extended = (change: SyncChange) => requiresSyncV2(JSON.parse(change.key)[0]);
 
 export async function exchangeSyncBatch(
-  state: { sync?: { revision: number; protocol?: number }; shared?: { revision: number } } | undefined,
+  state: { sync?: { revision: number; protocol?: number }; shared?: { revision: number; value?:{sourceRevision?:number} } } | undefined,
   accountId: string, pending: SyncChange[], exchange: (body: Batch) => Promise<any>,
 ) {
   const upgraded = state?.sync?.protocol === 2;
   const changes = pending.filter(change => upgraded || !extended(change))
     .sort((a,b) => syncOrder(a.key) - syncOrder(b.key)).slice(0, 100);
   const body: Batch = { protocol: 2, accountId, since: state?.sync?.revision ?? 0,
+    ...(state?.shared?.value ? {sourceRevision:state.shared.value.sourceRevision ?? state.shared.revision} : {}),
     sharedRevision: state?.shared?.revision ?? 0, restoreCatalog: !upgraded, changes };
   try {
     return { response: await exchange(body), submitted: changes };

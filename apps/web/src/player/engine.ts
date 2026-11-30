@@ -1,3 +1,4 @@
+import { subtitleLanguage } from "./subtitle-language";
 import { recordPlayback } from './preview-fragments';
 import type Hls from "hls.js";
 import { preferredResolutionIndex } from "@moa/shared";
@@ -40,13 +41,25 @@ export interface EngineHandle {
 export type FatalHandler = (message: string) => void;
 
 /** Attach a playback session to a <video>. hls.js is loaded only when needed. */
-export async function attach(video: HTMLVideoElement, session: PlaybackSession, start: number, onFatal: FatalHandler, preferredHeight?: number): Promise<EngineHandle> {
+export async function attach(video: HTMLVideoElement, session: PlaybackSession, start: number, onFatal: FatalHandler, preferredHeight?: number, native = false): Promise<EngineHandle> {
+  if (session.edl) {
+    const {attachEdl, attachSeparateMedia, splitHlsManifest} = await import('./edl-playback');
+    if (session.edl.kind === 'hls') {
+      const url = URL.createObjectURL(new Blob([splitHlsManifest(session.edl.streams)], {type: 'application/vnd.apple.mpegurl'}));
+      try {
+        const engine = await attach(video, {...session, edl: undefined, url, mime: 'application/vnd.apple.mpegurl'}, start, onFatal, preferredHeight);
+        return {...engine, destroy() { engine.destroy(); URL.revokeObjectURL(url); }};
+      } catch (error) { URL.revokeObjectURL(url); throw error; }
+    }
+    const destroy = (session.edl.kind === 'separate' ? attachSeparateMedia : attachEdl)(video,session.edl.streams,start,onFatal);
+    return {destroy, levels: () => [], level: () => -1, setLevel() {}, setPreferredHeight() {}};
+  }
   const isHls = session.mime === "application/vnd.apple.mpegurl" || /\.m3u8(\?|$)/.test(session.url);
   const connectionHint = import.meta.env.VITE_MOA_LITE === '1' ? ' PC에서는 연결 확장에 영상 사이트 권한을 허용해 주세요. 모바일에서는 직접 재생을 허용하는 소스가 필요해요.' : '';
   const nativeError = () => onFatal("영상 데이터를 재생하지 못했습니다." + connectionHint);
   const noop: EngineHandle = { destroy() { video.removeEventListener("error",nativeError); video.removeAttribute("src"); video.load(); }, levels: () => [], level: () => -1, setLevel() {}, setPreferredHeight() {} };
 
-  if (!isHls || (!(await hlsSupported()) && video.canPlayType("application/vnd.apple.mpegurl"))) {
+  if (native || !isHls || (!(await hlsSupported()) && video.canPlayType("application/vnd.apple.mpegurl"))) {
     video.addEventListener("error",nativeError);
     video.src = start > 0 ? `${session.url}#t=${start}` : session.url;
     return noop;
@@ -98,9 +111,9 @@ async function hlsSupported() {
 
 /* ---------- Subtitles ---------- */
 
-type Jassub = Pick<import("jassub").default, "destroy" | "ready" | "timeOffset" | "renderer" | "resize" | "_demandRender" | "_lastDemandTime">;
+type Jassub = Pick<import("jassub").default, "destroy" | "ready" | "timeOffset" | "renderer" | "resize" | "manualRender" | "_demandRender" | "_lastDemandTime">;
 type AssStyle = Awaited<ReturnType<Jassub["renderer"]["getStyles"]>>[number];
-export type SubtitleAppearance = { size: "small" | "medium" | "large" | "xlarge"; background: "original" | "none" | "soft" | "solid"; shadow?: "original" | "none" | "soft" | "strong" | number; outline?: "original" | "none" | "thin" | "thick" | number; scale?: number; padding?: number };
+export type SubtitleAppearance = { size: "small" | "medium" | "large" | "xlarge"; background: "original" | "none" | "soft" | "solid"; shadow?: "original" | "none" | "soft" | "strong" | number; outline?: "original" | "none" | "thin" | "thick" | number; scale?: number; padding?: number; preserveAss?: boolean };
 
 /** Shows one subtitle track at a time: VTT via <track>, ASS via libass (JASSUB). */
 export class SubtitleController {
@@ -182,7 +195,7 @@ export class SubtitleController {
     const renderer = this.ass, token = this.token;
     this.styling = this.styling.catch(() => {}).then(async () => {
       if (!renderer || token !== this.token || !this.originalStyles.length) return;
-      const { size, background, shadow = "original", outline = "original", scale, padding = 6 } = this.appearance;
+      const { size, background, shadow = "original", outline = "original", scale, padding = 6 } = this.appearance.preserveAss ? { size: "medium", background: "original" } as SubtitleAppearance : this.appearance;
       const originalEffects = background === "original" && shadow === "original" && outline === "original";
       const originalAppearance = (scale === undefined ? size === "medium" : scale === 100) && originalEffects;
       if (originalAppearance && !this.styled) return;
@@ -199,7 +212,11 @@ export class SubtitleController {
         if (outline !== "original") { style.Outline = typeof outline === "number" ? outline : { none: 0, thin: 1, thick: 3 }[outline]; style.OutlineColour = 0; }
         await renderer.renderer.setStyle(style, index);
       }
-      if (!originalEffects && !this.originalEvents) this.originalEvents = await renderer.renderer.getEvents();
+      if (!originalEffects && !this.originalEvents) {
+        const events = await renderer.renderer.getEvents();
+        if (token !== this.token) return;
+        this.originalEvents = events;
+      }
       for (const [index, event] of this.originalEvents?.entries() ?? []) {
         if (token !== this.token) return;
         const Text = event.Text?.replace(/\{[^}]*\}/g, block => {
@@ -259,14 +276,16 @@ export class SubtitleController {
       if (token !== this.token) return;
       const workerUrl = compatibilityPlayback() ? (await import("./subtitle-worker.ts?worker&url")).default : undefined;
       if (token !== this.token) return;
+      const cjkFont = new URL('/fonts/NotoSansCJKjp-Regular.woff2', location.origin).href;
+      const japanese = subtitleLanguage(track) === 'ja';
       const renderer = new JASSUB({
         workerUrl,
         video: this.video,
         subUrl: track.url,
         // Load the fallback before the first frame, including paused seeks.
-        fonts: [...this.fonts, fallbackFont],
+        fonts: [...this.fonts, fallbackFont, ...(japanese ? [cjkFont] : [])],
         // Korean glyphs: default libass fallback has none.
-        availableFonts: { pretendard: fallbackFont },
+        availableFonts: { pretendard: fallbackFont, "noto sans cjk jp": cjkFont },
         defaultFont: "pretendard",
         prescaleFactor: 1,
         maxRenderHeight: 1440,
@@ -276,8 +295,11 @@ export class SubtitleController {
       this.ass = renderer;
       await renderer.ready;
       if (token !== this.token) return;
-      this.originalStyles = await renderer.renderer.getStyles();
-      if (token === this.token) await this.applyAppearance();
+      const styles = await renderer.renderer.getStyles();
+      if (token !== this.token) return;
+      this.originalStyles = styles;
+      await this.applyAppearance();
+      if (token === this.token) await this.renderPausedAss(renderer);
     } catch (error) {
       if (token !== this.token) return;
       this.clear();
@@ -303,7 +325,9 @@ export class SubtitleController {
         if (stale()) return;
         await renderer.renderer.setTrackByUrl(track.url);
         if (token !== this.token) return;
-        this.originalStyles = await renderer.renderer.getStyles();
+        const styles = await renderer.renderer.getStyles();
+        if (stale()) return;
+        this.originalStyles = styles;
         this.originalEvents = null;
         this.styled = false;
         if (token === this.token) await this.applyAppearance();
@@ -372,7 +396,7 @@ export class SubtitleController {
     // does not implement lineAlign. Include the complete wrapped block height.
     const measure = style ? document.createElement("div") : null;
     if (measure) {
-      measure.style.cssText = `position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;padding:0;border:0;margin:0;font:600 ${fontSize}px/${step}px "Pretendard Variable",Pretendard,sans-serif;`;
+      measure.style.cssText = `position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;padding:0;border:0;margin:0;font:600 ${fontSize}px/${step}px "Pretendard Variable",Pretendard,"Noto Sans CJK JP",sans-serif;`;
       document.body.append(measure);
     }
     try {
@@ -407,19 +431,33 @@ export class SubtitleController {
   }
 
   /** Shift subtitles by `seconds` (positive = show later). */
+  // A new ASS worker can finish after the last paused video frame was delivered.
+  // Present that frame immediately when a corrected copy loads or a manual offset changes.
+  private async renderPausedAss(renderer: Jassub) {
+    if (this.video.paused && this.video.videoWidth && this.video.videoHeight && !this.video.seeking) {
+      await renderer.manualRender({ mediaTime: this.video.currentTime, width: this.video.videoWidth,
+        height: this.video.videoHeight, expectedDisplayTime: performance.now() }, true);
+    }
+  }
+
+  /** Shift subtitles by `seconds` (positive = show later). */
   setOffset(seconds: number) {
     this.offset = seconds;
-    if (this.ass) this.ass.timeOffset = -seconds;
+    if (this.ass && this.ass.timeOffset !== -seconds) {
+      this.ass.timeOffset = -seconds;
+      if (this.ass.renderer) void this.renderPausedAss(this.ass).catch(() => {});
+    }
     this.applyVttOffset();
   }
 
   private applyVttOffset() {
-    const cues = this.trackEl?.track.cues;
-    // A loading track can expose an empty list. Do not mark the offset applied
-    // until there are actual cues; the load event will retry it.
-    if (!cues?.length) return;
+    const el = this.trackEl;
+    // The browser can expose an empty or partial cue list before the load event.
+    if (!el || el.readyState !== el.LOADED) return;
+    const cues = el.track.cues;
+    if (!cues) return;
     const delta = this.offset - this.shifted;
-    if (delta) {
+    if (delta && cues.length) {
       for (const cue of Array.from(cues)) { cue.startTime += delta; cue.endTime += delta; }
       this.shifted = this.offset;
     }

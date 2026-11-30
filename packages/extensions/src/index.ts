@@ -2,6 +2,7 @@ export { invokeMangayomi } from './runtime.js';
 export type { MangayomiInvocation, PreferenceValues } from './runtime.js';
 export { preferenceSchema, trimPreferenceState, validatePreferenceState } from './preferences.js';
 export { compatibilityHttp } from './http.js';
+export { isPublicSourceAddress } from './vendor/source-http.mjs';
 export { ExtensionRuntimeError, runExtension } from './vendor/host.mjs';
 export * from './types.js';
 export * from './repository.js';

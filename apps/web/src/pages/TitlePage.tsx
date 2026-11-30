@@ -1,3 +1,5 @@
+import {InlinePlugins} from '../features/plugins/PluginSlots';
+import { TitleReviews } from "../features/title/TitleReviews";
 import { TitleOverview } from '../components/TitleOverview';
 import { TitleSources } from '../components/TitleSources';
 import { ArrowDownUp, ArrowLeft, Check, Clapperboard, Play, Plus, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
@@ -7,7 +9,8 @@ import type { Episode, MediaDetail } from "@moa/shared";
 import { useGroupWatchlist, useMedia, useSourceDetailRefresh, useWatchlistChange, watchlistFailureText } from "../api/queries";
 import { Artwork, TitleLogo } from "../components/Artwork";
 import { MetaLine } from "../components/Hero";
-import { MetadataCredit, PeopleRow, SimilarRow, TrailerDialog } from "../components/TitleExtras";
+import { TrailerDialog } from "../components/TrailerDialog";
+import { MetadataCredit, PeopleRow, SimilarRow } from "../components/TitleExtras";
 import { Button, ButtonLink, EmptyState, ProgressBar, Skeleton } from "../components/ui";
 import { ApiError } from "../lib/api";
 import { foreignCode, foreignLang, langLabel, seasonInfo, type SeasonInfo } from "../lib/card-meta";
@@ -284,9 +287,11 @@ export function TitlePage() {
       </section>
 
       <div className="title-body">
+        <InlinePlugins placement="detail" />
         <TitleSources key={`sources-${m.id}`} id={m.id} title={m.title}/>
         {!isMovie && <Episodes key={`episodes-${m.id}`} media={m} />}
-        {!!m.people?.length && <PeopleRow people={m.people} />}
+        <TitleReviews key={`reviews-${m.id}`} mediaId={m.id} />
+        <PeopleRow key={`people-${m.id}`} people={m.people ?? []} mediaId={m.id} linked={Boolean(m.metadata?.id)} />
         {!!m.similar?.length && <SimilarRow items={m.similar} />}
         {m.fileInfo && (
           <section className="file-info" aria-label="파일 정보">
@@ -302,7 +307,7 @@ export function TitlePage() {
         )}
         <MetadataCredit media={m} />
       </div>
-      {trailer && m.trailer && <TrailerDialog videoKey={m.trailer} title={m.title} onClose={() => setTrailer(false)} />}
+      {trailer && m.trailer && <TrailerDialog mediaId={m.id} keys={m.trailers ?? [m.trailer]} title={m.title} onClose={() => setTrailer(false)} />}
     </div>
   );
 }

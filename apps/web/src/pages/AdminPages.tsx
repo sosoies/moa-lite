@@ -1,3 +1,7 @@
+import {WebsitePlugins} from '../features/plugins/PluginSlots';
+import { LocalSubtitleLibrary } from "../components/LocalSubtitleLibrary";
+import { RecommendationSettings } from "../components/RecommendationSettings";
+import { CatalogProviderSettings } from "../components/CatalogProviderSettings";
 import { clearResumeScenes } from '../player/resume-scene';
 import { useSettingSaveFeedback } from '../components/useSettingSaveFeedback';
 import { SubtitleStyleControls } from '../components/SubtitleStyleControls';
@@ -198,6 +202,7 @@ export function SettingsPage() {
     { value: "controls", label: "조작", group: "이 기기", icon: <Gamepad2 size={18} />, scope: "리모컨·키보드·터치로 다루는 방식이에요. 이 브라우저에만 저장돼요." },
     { value: "experimental", label: "실험 기능", group: "이 기기", icon: <FlaskConical size={18} />, scope: "동작이 바뀌거나 없어질 수 있어요." },
     ...(admin ? [
+      { value: "plugins", label: "웹 플러그인", group: "서버 관리", icon: <Puzzle size={18} />, scope: "" },
       { value: "sources", label: "영상 소스", group: "서버 관리", icon: <Tv size={18} />, scope: "" },
       { value: "library", label: "작품 정보", group: "서버 관리", icon: <FolderOpen size={18} />, scope: "" },
       ...(hasLoginGate ? [{ value: "accounts", label: "계정과 초대", group: "서버 관리", icon: <Users size={18} />, scope: "" }] : []),
@@ -250,6 +255,7 @@ export function SettingsPage() {
         <div className="settings-card">
           {row("다음 화 자동 재생", "에피소드가 끝나면 다음 화를 이어서 재생합니다.", <Toggle label="다음 화 자동 재생" checked={s.autoplayNext} onChange={value => void save({ autoplayNext: value })} />, "autoplayNext")}
           {s.autoplayNext && row("자동 재생 대기 시간", "다음 화 카드가 나온 뒤 재생까지 기다리는 시간", select("autoplayDelay", [[3, "3초"], [5, "5초"], [10, "10초"], [15, "15초"]]), "autoplayDelay")}
+          {row("영화·시리즈 오프닝과 엔딩", "연결된 TMDB 작품과 실제 길이가 일치할 때 TheIntroDB의 구간을 표시해요.", <Toggle label="영화·시리즈 오프닝과 엔딩" checked={s.generalSkipEnabled !== false} onChange={value=>void save({generalSkipEnabled:value})} />, "generalSkipEnabled")}
           <NextEpisodeLeadSetting key={currentProfileId()} seconds={s.nextEpisodeLeadSeconds ?? 0} save={value => saveSettings({ nextEpisodeLeadSeconds: value })} />
           {row("시청 기록 작품별로 보기", "시청 기록에서 작품마다 가장 최근 회차만 보여줘요. 끄면 회차별로 모두 보여줘요.", <Toggle label="시청 기록 작품별로 보기" checked={s.groupHistory} onChange={value => void save({ groupHistory: value }).then(saved => { if (saved) void client.invalidateQueries({ queryKey: keys.history }); })} />, "groupHistory")}
           {row("기본 화질", "네트워크가 느리면 낮은 화질이 끊김이 적어요.", select("preferredQuality", [["auto", "자동"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]]), "preferredQuality")}
@@ -278,21 +284,24 @@ export function SettingsPage() {
         </div>
       </section>}
       {category === "subtitles" && <section className="settings-group">
+        <LocalSubtitleLibrary key={currentProfileId()} />
         <h2>자막 모양 · 이 기기</h2>
         <div className="settings-card"><SubtitleStyleControls settings={s} save={patch => void save(patch)} /></div>
         <p className="settings-hint">싱크는 재생 화면의 자막 설정에서 조절해요.</p>
       </section>}
       {category === "experimental" && <section className="settings-group"><h2>이 기기에서만</h2><div className="settings-card">
         {row("탐색 장면 미리보기", "탐색 막대에서 이 기기에 이미 받은 영상의 장면을 표시해요.", <Toggle label="탐색 장면 미리보기" checked={device.seekPreview} onChange={value => setPref("seekPreview", value)} />)}
+        {row("Anime4K 화질 보정", "지원되는 기기 GPU로 1080p 이하 영상을 2배 확대해요.", <Toggle label="Anime4K 화질 보정" checked={device.experimentalAnime4k} onChange={value => setPref("experimentalAnime4k", value)} />)}
         {row("이어보기 장면", "홈에 마지막으로 저장한 재생 위치의 장면을 표시해요. 장면은 이 기기에만 저장돼요.", <Toggle label="이어보기 장면" checked={device.showResumeScene} onChange={value => { setPref("showResumeScene", value); if (!value && currentProfileId() && account) clearResumeScenes(currentProfileId()!, undefined, account.id); }} />)}
         {row("다른 소스 시즌 모아보기", "작품 상세의 시즌 메뉴에 다른 소스에 있는 정규 시즌까지 모아 순서대로 보여줘요. 시즌을 찾는 동안 목록이 늦게 채워질 수 있어요.", <Toggle label="다른 소스 시즌 모아보기" checked={device.seasonSwitcher} onChange={value => setPref("seasonSwitcher", value)} />)}
         {row("작품 묶기", "여러 소스의 같은 작품을 카드 하나로 합쳐 보여줘요. 끄면 소스별 결과를 그대로 보여줘요.", <Toggle label="작품 묶기" checked={device.titleGrouping} onChange={value => setPref("titleGrouping", value)} />)}
       </div></section>}
       {category === "about" && <section className="settings-group"><div className="settings-card"><Link to="/about" className="setting setting-link">정보/크레딧<ChevronRight size={18} /></Link>{admin && <Link to="/settings/diagnostics" className="setting setting-link">진단 · 할당량<ChevronRight size={18} /></Link>}</div></section>}
-      {category === "tabs" && <NavigationSettings />}
+      {category === "tabs" && <><RecommendationSettings settings={s} save={patch => void save(patch)} /><NavigationSettings /></>}
       {admin && category === "sources" && <section className="settings-group"><div className="settings-card"><Link to="/sources" className="setting setting-link">영상 소스 관리<ChevronRight size={18} /></Link><ConnectorLink /></div></section>}
+      {admin && category === "plugins" && <WebsitePlugins admin={admin} />}
       {admin && category === "accounts" && <Link to="/accounts" className="setting setting-link">계정과 초대<ChevronRight size={18} /></Link>}
-      {admin && category === "library" && <><section className="settings-group"><h2>작품 정보</h2><div className="settings-card"><TmdbSettings /></div><p className="settings-hint">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></section></>}
+      {admin && category === "library" && <><section className="settings-group"><h2>작품 정보</h2><div className="settings-card"><TmdbSettings /></div><p className="settings-hint">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></section><CatalogProviderSettings /></>}
       {admin && category === "translation" && <><TranslationSettings /><section className="settings-group"><h2>요청 설정</h2><div className="settings-card"><RequestControls /></div></section></>}
       </div>
       </div>

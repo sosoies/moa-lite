@@ -1,0 +1,103 @@
+import { chromium } from 'playwright-core';
+import { createServer } from 'node:http';
+import { resolve, extname } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { authDatabase } from '../server/auth.js';
+import { createLiteApplication } from '../server/app.js';
+import { MemoryDocuments } from '../server/documents.js';
+import { synchronize } from '../server/sync.js';
+
+const store = new MemoryDocuments(), db = await authDatabase();
+const tokens = ['first','second'].map(()=>randomBytes(32).toString('base64url'));
+for (const role of ['admin','member']) db.prepare('INSERT INTO accounts(id,username,salt,hash,role,created_at) VALUES(?,?,?,?,?,?)').run(role,role,'00','00',role,Date.now());
+for (const token of tokens) db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)').run(createHash('sha256').update(token).digest('hex'),'admin',Date.now()+3600000,Date.now(),0);
+await store.compareSet('auth',0,Buffer.from(db.export()).toString('base64'));db.close();
+await synchronize(store,'admin',{ since:0,changes:[{key:'["profiles","p"]',base:0,value:{id:'p',name:'테스트',color:'blue',kids:0,created_at:new Date().toISOString(),account_id:'admin',avatar:null}}]});
+const dist = resolve(import.meta.dirname,'../../web/dist'), mime:Record<string,string> = {'.html':'text/html','.js':'application/javascript','.wasm':'application/wasm','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.woff2':'font/woff2'};
+let app: ReturnType<typeof createLiteApplication>;
+const server = createServer(async(req,res)=>{
+  if (/^\/(api|__moa)\//.test(req.url!)) { await app.handle(req,res); return; }
+  const file = resolve(dist,'.'+new URL(req.url!,'http://localhost').pathname);
+  try {
+    if (!file.startsWith(dist+'/')) throw new Error();
+    const bytes=await readFile(file);res.setHeader('Content-Type',mime[extname(file)]??'application/octet-stream');res.end(bytes);
+  } catch {res.setHeader('Content-Type','text/html');res.end(await readFile(dist+'/index.html'));}
+});
+await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));
+const origin = 'http://127.0.0.1:'+(server.address() as {port:number}).port;
+let providerRequests = 0;
+const translationFetch: typeof fetch = async (url,init) => {
+  providerRequests++;
+  assert.equal(String(url),'https://api.openai.com/v1/chat/completions');
+  assert.equal(new Headers(init?.headers).get('authorization'),'Bearer test-synthetic-openai-key');
+  assert.equal(JSON.parse(String(init?.body)).model,'custom/fixture-model');
+  return Response.json({choices:[{finish_reason:'stop',message:{content:'{"lines":[{"id":0,"text":"안녕"}]}'}}]});
+};
+app=createLiteApplication({store,origin,translationFetch,secret:'fixture-only-secret-01234567890123456789',setupCode:'LITE-TEST-SETU-P001'});
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH??chromium.executablePath(),args:['--no-sandbox']});
+try {
+  const [first,second]=await Promise.all(tokens.map(async (token,i)=>{
+    const ctx=await browser.newContext({ viewport:i===0?{width:1280,height:800}:{width:390,height:844} });
+    await ctx.route(url=>url.origin!==origin,route=>route.abort());
+    await ctx.addCookies([{name:'moa_session',value:token,url:origin,httpOnly:true}]);
+    const page=await ctx.newPage();page.setDefaultTimeout(15000);return page;
+  }));
+  await first.goto(origin+'/profiles');
+  await first.getByRole('button',{name:'프로필 관리'}).click();
+  await first.getByRole('button',{name:'테스트 편집'}).click();
+  await first.getByRole('button',{name:'PIN 설정'}).click();
+  await first.getByLabel('새 PIN').fill('5678');await first.getByLabel('PIN 확인').fill('5678');
+  await first.getByRole('button',{name:'저장',exact:true}).click();
+  await first.getByRole('heading',{name:'프로필 관리'}).waitFor();
+  await second.goto(origin+'/profiles');
+  await second.getByRole('button',{name:/테스트/}).click();
+  await second.getByRole('heading',{name:'테스트 PIN 입력'}).waitFor();
+  if (process.env.MOA_UI_INSPECTION) await second.screenshot({path:resolve(process.env.MOA_UI_INSPECTION,'pin.png')});
+  await second.getByLabel('PIN',{exact:true}).fill('1111');await second.getByRole('button',{name:'확인'}).click();
+  await second.getByText('PIN이 일치하지 않아요.').waitFor();
+  await second.getByLabel('PIN',{exact:true}).fill('5678');await second.getByRole('button',{name:'확인'}).click();
+  await second.waitForURL(origin+'/');
+  await first.getByRole('button',{name:'완료',exact:true}).click();
+  await first.getByRole('button',{name:/테스트/}).click();
+  await first.getByLabel('PIN',{exact:true}).fill('5678');await first.getByRole('button',{name:'확인'}).click();
+  await first.waitForURL(origin+'/');
+  await first.goto(origin+'/accounts');
+  await first.getByRole('button',{name:/member/}).click();
+  const permission=first.getByRole('checkbox',{name:'자막 번역'});
+  await Promise.all([first.waitForResponse(r=>r.url().endsWith('/accounts/member')&&r.status()===204),permission.click()]);
+  await first.reload();
+  await first.getByRole('button',{name:/member/}).click();
+  assert.equal(await permission.isChecked(),false);
+  if (process.env.MOA_UI_INSPECTION) await first.screenshot({path:resolve(process.env.MOA_UI_INSPECTION,'accounts.png')});
+  await first.goto(origin+'/settings#translation');
+  const keys=first.getByLabel('추가할 API 키');await keys.fill('test-only-synthetic-key');
+  await first.getByRole('button',{name:'키 저장',exact:true}).first().click();
+  await first.getByRole('button',{name:'1번 키 검사'}).waitFor();
+  await second.goto(origin+'/settings#translation');
+  await second.getByRole('button',{name:'1번 키 검사'}).waitFor();
+  assert.equal(await second.locator('body').innerText().then(text=>text.includes('test-only-synthetic-key')),false);
+  if (process.env.MOA_UI_INSPECTION) await second.screenshot({path:resolve(process.env.MOA_UI_INSPECTION,'translation.png')});
+  const service=first.getByRole('combobox',{name:'번역 서비스'});
+  await service.click();
+  await first.getByRole('option',{name:'OpenAI',exact:true}).click();
+  await first.getByRole('combobox',{name:'번역 모델'}).filter({hasText:'gpt-4o-mini'}).waitFor();
+  assert.equal(await first.getByRole('button',{name:'1번 키 검사'}).count(),0);
+  await first.getByLabel('추가할 API 키').fill('test-synthetic-openai-key');
+  await first.getByRole('button',{name:'키 저장',exact:true}).click();
+  await first.getByRole('button',{name:'1번 키 검사'}).waitFor();
+  await first.getByRole('combobox',{name:'번역 모델'}).click();
+  await first.getByRole('listbox',{name:'번역 모델'}).getByRole('option',{name:'직접 입력',exact:true}).click();
+  await first.getByLabel('번역 모델 ID').fill('custom/fixture-model');
+  await first.getByRole('button',{name:'모델 저장'}).click();
+  await first.getByRole('combobox',{name:'번역 모델'}).filter({hasText:'custom/fixture-model'}).waitFor();
+  assert.equal(providerRequests,0,'no supplier traffic from installation, device restore, or config edits');
+  await first.getByRole('button',{name:'1번 키 검사'}).click();
+  await first.getByText('정상 · 현재 모델로 번역할 수 있어요.').waitFor();
+  assert.equal(providerRequests,1);
+  await second.reload();
+  await second.getByText('정상 · 현재 모델로 번역할 수 있어요.').waitFor();
+  assert.equal(providerRequests,1);
+  console.log('PASS profile PIN, member permission persisted, cross-device masked keys, provider/model switch and explicit key test');
+} finally {await browser.close();await new Promise<void>(resolve=>server.close(()=>resolve()));}

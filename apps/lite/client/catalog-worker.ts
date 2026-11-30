@@ -1,3 +1,8 @@
+import {validatePreferenceState,trimPreferenceState} from '../../../packages/extensions/src/preferences.js';
+import {rebaseShared} from './shared-rebase.js';
+import { catalogProviders } from './catalog-providers.js';
+import { subtitleMemory } from './subtitle-memory.js';
+import { subtitleLibrary } from './subtitle-library.js';
 import { claimLegacyOnlineChoice, claimOnlineSubtitle, onlineSubtitleOwners, removeOwnedSubtitle, savedOnlineSubtitles, subtitleChoiceId } from './local-online-subtitles.js';
 import { watchlistUpdates } from '../../server/src/watchlist-updates.js';
 import { identitySchema, workIdentity, episodeIdentity, restoreIdentities } from './source-identity-sync.js';
@@ -33,6 +38,7 @@ import { applyAvailability, availabilitySchema, episodeAvailability, expireOlder
 const SQL = initSqlJs({ locateFile: () => '/runtime/sql-wasm.wasm' });
 const primary = Object.fromEntries(Object.entries(syncSchema).map(([table, schema]) => [table, schema.key]));
 const order = Object.keys(primary);
+let providers: ReturnType<typeof catalogProviders>;
 let database: SqliteDatabase, db: Store, catalog: Catalog, sources: Sources, groups: TitleGroups, franchises: Franchises, tmdb: Tmdb;
 let actor: Account, config: any, syncState: any, shared: any;
 const sessions = new Map<string, PlaybackSession>();
@@ -50,18 +56,44 @@ async function initialize(state: any, account: Account, settings: any) {
     actor = account; config = settings; syncState = state.sync; shared = state.shared; return;
   }
   const previous = database;
-  if (sources) { tmdb.close(); await franchises.close(); await sources.close(); }
+  if (sources) { providers.close(); tmdb.close(); await franchises.close(); await sources.close(); }
   actor = account; config = settings;
   const sql = await SQL;
   database = new SqliteDatabase(sql, state?.bytes ? new Uint8Array(state.bytes) : undefined);
   if (sameAccount && published && state?.bytes) mergeBackground(sql, published, previous, database);
   previous?.close();
   db = new Store('', database as any); catalog = new Catalog(db); sources = new Sources(db, catalog); groups = new TitleGroups(catalog);
+  db.db.exec('CREATE TABLE IF NOT EXISTS lite_source_runtime(source TEXT PRIMARY KEY,signature TEXT NOT NULL,state TEXT NOT NULL)');
+  const signature = (id:string) => {
+    const row=db.get('SELECT sha256,preferences FROM source_entries WHERE id=?',id);
+    return row?.sha256+':'+createHash('sha256').update(row?.preferences ?? '{}').digest('hex');
+  };
+  const devicePreferences = (id:string) => JSON.parse(db.get('SELECT state FROM lite_source_runtime WHERE source=? AND signature=?',id,signature(id))?.state ?? '{}');
+  sources.saveDevicePreferences = (id,changes) => {
+    const updated=trimPreferenceState({...devicePreferences(id),...changes},Object.keys(changes));
+    validatePreferenceState(updated);
+    db.run('INSERT OR REPLACE INTO lite_source_runtime VALUES(?,?,?)',id,signature(id),JSON.stringify(updated));
+  };
+  const preferenceCache = new Map<string,Promise<Record<string,any>>>();
+  sources.resolvePreferences = async (id,stored) => {
+    const {__moaLitePreferenceRef:ref,...changes} = stored;
+    const runtime=devicePreferences(id);
+    if (typeof ref !== 'string') return {...changes,...runtime};
+    const key = id + ':' + ref;
+    let task = preferenceCache.get(key);
+    if (!task) {
+      if (preferenceCache.size >= 100) preferenceCache.clear();
+      task = host('api',{path:'/lite/source-preferences',body:{id,ref}}).catch(error=>{preferenceCache.delete(key);throw error;});
+      preferenceCache.set(key,task);
+    }
+    return {...await task,...changes,...runtime};
+  };
   // Credentials remain on the server. The original matcher sends requests through this broker.
   tmdb = new Tmdb(db, () => {}, { token: config.tmdb.configured ? 'broker' : undefined, fetch: async (url: any, init?: RequestInit) => {
     const wire = await host('api', { path: '/lite/tmdb', body: { url: String(url) } }, init?.signal ?? undefined);
     return new Response(JSON.stringify(wire.value), { status: wire.status, headers: { 'Content-Type': 'application/json', ...(wire.retryAfter ? { 'Retry-After': wire.retryAfter } : {}) } });
   } });
+  providers = catalogProviders(db, catalog, groups, tmdb, Boolean(config.kobis?.configured));
   catalog.metadata = tmdb.enabled;
   franchises = new Franchises(catalog, groups, sources, tmdb);
   syncState = state?.sync ?? { revision: 0, rows: {}, pending: {} };
@@ -72,7 +104,7 @@ async function initialize(state: any, account: Account, settings: any) {
   availabilitySchema(db);
   onlineSubtitleOwners(db);
   database.onWrite = checkpoint;
-  sharedBaseline = JSON.stringify(shared.pending ?? shared.value ?? sharedValue());
+  sharedBaseline = JSON.stringify(sharedValue());
 }
 function snapshotRows() {
   const result: Record<string, any> = {};
@@ -172,6 +204,7 @@ function applyShared(value: any) {
     for (const row of value.sources) if (db.get('SELECT 1 FROM source_address_state WHERE source_id=?', row.id)) identities.sync(row.id, JSON.parse(row.installed_entry || row.entry).baseUrl || '');
     db.run('DELETE FROM source_backups');
     for (const row of value.backups ?? []) if (installed.has(row.source_id)) db.run('INSERT INTO source_backups VALUES(?,?,?,?,?)', row.source_id, row.entry, row.code, row.sha256, row.preferences);
+    db.run('DELETE FROM lite_source_runtime WHERE source NOT IN (SELECT id FROM source_entries WHERE code IS NOT NULL)');
     db.saveDefaultNavigation(value.navigation ?? null);
   });
 }
@@ -213,10 +246,12 @@ async function startJob(id: string, pid: string, body: any) {
   if (!config.translation.enabled) throw new ApiFailure(409, 'translation-disabled');
   const value = await normalizedSubtitle(body.content, body.format), doc = subtitleDocument(value.content, value.format);
   if (!doc.lines.length) throw new ApiFailure(400, 'translation-invalid-subtitle');
-  const digest = hash(value.content + config.translation.model);
+  const endpoint = JSON.stringify([config.translation.provider ?? 'gemini', config.translation.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta']);
+  const standard = endpoint === JSON.stringify(['gemini','https://generativelanguage.googleapis.com/v1beta']);
+  const digest = hash(value.content + config.translation.model + (standard ? '' : endpoint));
   const old = db.all('SELECT payload FROM lite_jobs WHERE episode=? AND profile=?', id, pid).map(r => JSON.parse(r.payload)).find(r => r.digest === digest);
   if (old?.state === 'completed') { old.cached = true; return jobView(old); }
-  const job = { id: old?.id ?? randomUUID(), episode: id, profile: pid, content: value.content, format: value.format, digest, model: config.translation.model, state: 'queued', output: old?.output ?? {}, startAt: body.startAt ?? 0, sourceLanguage: body.sourceLanguage ?? '', revision: (old?.revision ?? 0) + 1, attempts: 0 };
+  const job = { id: old?.id ?? randomUUID(), episode: id, profile: pid, content: value.content, format: value.format, digest, endpoint, model: config.translation.model, state: 'queued', output: old?.output ?? {}, startAt: body.startAt ?? 0, sourceLanguage: body.sourceLanguage ?? '', revision: (old?.revision ?? 0) + 1, attempts: 0 };
   saveJob(job); return jobView(job);
 }
 async function playback(pid: string, body: any): Promise<PlaybackSession> {
@@ -242,15 +277,25 @@ async function playback(pid: string, body: any): Promise<PlaybackSession> {
         const format = /\.(ass|ssa)(?:\?|$)/i.test(sub.file) ? 'ass' : /\.smi(?:\?|$)/i.test(sub.file) ? 'smi' : 'vtt';
         converted = format === 'vtt' ? {content:subtitleVtt(content),format:'vtt'} : await normalizedSubtitle(content, format);
       }
-      subtitles.push(track(converted.content, converted.format, { id: `extension-${i}`, label: sub.label || `자막 ${i + 1}`, source: 'extension', lang: /한국|korean|\bko\b/i.test(sub.label ?? '') ? 'ko' : undefined }));
+      subtitles.push(track(converted.content, converted.format, { id: `extension-${i}`, label: sub.label || `자막 ${i + 1}`, source: 'extension', ...(!Object.keys(item.headers ?? {}).length && /^https:.*\.vtt(?:[?#]|$)/i.test(sub.file) ? {receiverUrl: sub.file} : {}), lang: /한국|korean|\bko\b/i.test(sub.label ?? '') ? 'ko' : undefined }));
     } catch { /* A failing optional subtitle must not prevent playback. */ }
   }
+  const memory = subtitleMemory(db,pid);
   for (const row of savedOnlineSubtitles(db,groups,pid,ep.id)) subtitles.push(onlineTrack(row));
   for (const row of db.all('SELECT payload FROM lite_jobs WHERE episode=? AND profile=?', ep.id, pid)) { const view = jobView(JSON.parse(row.payload)); if (view.track) subtitles.push(view.track); }
   const progress = list.find(episode => episode.id === ep.id)?.progress;
   const savedPosition = !progress?.completed ? progress?.position ?? 0 : 0;
   const session: PlaybackSession = { sessionId: randomUUID(), episodeId: ep.id, mediaId: detail.id, mediaTitle: detail.title, mediaType: playbackMediaType(db, detail.id, detail.type), episodeTitle: ep.title, episodeLabel: `S${ep.season}:E${ep.number}`, mode: 'direct', ...(item.url.startsWith('data:') && item.originalUrl ? { originalUrl: item.originalUrl } : {}), url: item.url, mime: remoteMediaType(item.url), headers: item.headers ?? {}, transport: 'direct', live, duration: ep.duration || 0, streams, streamId, startPosition: live ? 0 : body.startPosition ?? savedPosition, resumeFromHistory: !live && body.startPosition == null && savedPosition > 0, subtitles, audioTracks: [], next: !live && next ? { episodeId: next.id, title: detail.title, label: next.title, thumb: next.thumb } : null };
+  if (item.edl) {
+    const video = item.edl.streams.find(stream => stream.type !== 'audio')!;
+    const audio = item.edl.streams.filter(stream => stream.type === 'audio');
+    session.audioTracks = audio.map((stream,index) => ({id: String(index), label: stream.label || `음성 ${index+1}`, default: index === 0}));
+    const selected = body.audioTrackId === undefined ? 0 : session.audioTracks.findIndex(track => track.id === body.audioTrackId);
+    if (selected < 0) throw new ApiFailure(400,'audio-track-not-found');
+    session.edl = {kind: item.edl.kind, streams: [video, ...(audio[selected] ? [audio[selected]] : [])]};
+  }
   if (!live) session.continueVisibility = { token: visibility?.token ?? null, startPosition: session.startPosition };
+  session.subtitleMemory = {cutoff: memory.cutoff, cleared: memory.cleared};
   session.subtitleChoiceId = db.get('SELECT choice FROM subtitle_choices WHERE profile_id=? AND episode_id=?', pid, ep.id)?.choice;
   sessions.set(session.sessionId, session); return session;
 }
@@ -275,13 +320,39 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
   if (p === '/source-repositories') { if (method === 'DELETE') { admin(); return sources.removeRepository(body.url); } return sources.repositories(); }
   if (p === '/sources') return sources.list();
   if (p === '/sources/refresh') { admin(); if (body.kind && body.kind !== 'mangayomi-js') throw new ApiFailure(400, 'compatibility_feature_unsupported'); return sources.refresh(body.url, 'mangayomi-js'); }
-  if (p === '/sources/remove' || parts[0] === 'sources' && method === 'DELETE') { admin(); return sources.remove(body.ids ?? [id]); }
+  if (p === '/sources/remove' || parts[0] === 'sources' && method === 'DELETE') { admin(); const result=await sources.remove(body.ids ?? [id]); db.run('DELETE FROM lite_source_runtime WHERE source NOT IN (SELECT id FROM source_entries WHERE code IS NOT NULL)'); return result; }
   if (p === '/admin/cache-stats') { admin(); return sources.stats.snapshot(); }
   if (p === '/network') return { defaultProxy: '', revision: 0 };
   if (p === '/admin/default-navigation' && method === 'GET') { admin(); return { navigation: db.defaultNavigation() }; }
   const prof = profile(pid);
+  if (p === '/subtitle-memory' && ['GET','PATCH','DELETE'].includes(method)) return subtitleMemory(db,prof,method,body?.days);
+  if (parts[0] === 'subtitle-library') return subtitleLibrary(db,prof,mediaId => catalog.kids.assert(mediaId,prof),parts,method,jobView);
+  if (p.startsWith('/lite/plugin-data/') && method === 'POST') return providers.plugin(parts.slice(2).join('/'), prof, body);
+  if (p === '/recommendations' && method === 'GET') {
+    if (db.settings(prof).recommendationsEnabled !== false && tmdb.enabled) await providers.feedback(prof, 'read');
+    return providers.recommendations.get(prof);
+  }
+  if (parts[0] === 'recommendations' && id === 'dismissals') {
+    if (!parts[2] && method === 'DELETE') return providers.feedback(prof,'reset');
+    if (parts[2] && ['PUT','DELETE'].includes(method)) return providers.feedback(prof,method === 'DELETE' ? 'undo' : 'dismiss',parts[2]);
+    throw new ApiFailure(400,'invalid-recommendation');
+  }
+  if (p === '/discovery/random' && method === 'GET') {
+    const rows = db.all(`SELECT m.id FROM media m JOIN source_media sm ON sm.media_id=m.id
+      JOIN source_entries se ON se.id=sm.source_id AND se.enabled=1 AND se.live=0 WHERE m.id != ? ORDER BY random() LIMIT 100`, q.exclude ?? '');
+    const ids = catalog.kids.filter(rows,prof).map(r=>r.id);
+    const resolved = groups.resolve(q.exclude ? [q.exclude,...ids] : ids, prof);
+    return resolved.filter(card=>card.id !== q.exclude && !card.groupMemberIds?.includes(q.exclude)).slice(0,12);
+  }
   if (parts[0] === 'sources' && id) {
     const action = parts[2];
+    if (action === 'prefetch') {
+      admin();
+      const row = db.get('SELECT enabled,live FROM source_entries WHERE id=?', id);
+      if (!row?.enabled || row.live) throw new ApiFailure(400,'source-ineligible');
+      await sources.browse(id,prof,'popular',1,'');
+      return {checked:true};
+    }
     if (action === 'browse') {
       const mode = body.mode ?? q.mode ?? 'popular';
       const page = await sources.browse(id, prof, mode, body.page ?? Number(q.page ?? 1), body.q ?? q.q ?? '', body.selection);
@@ -332,6 +403,13 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
   if (p === '/media/groups/resolve') return groups.resolve(body.ids, prof, body.query);
   if (p === '/media/groups/candidates') return groups.candidates(q.q ?? '', prof);
   if (parts[0] === 'media' && id) {
+    if (parts[2] === 'trailers') {
+      catalog.kids.assert(id,prof);
+      const detail = catalog.detail(id,prof);
+      const trailers = detail.trailers ?? (detail.trailer ? [detail.trailer] : []);
+      if (!config.youtube?.configured || !trailers.length) return { trailers, checked:false };
+      return host('api',{path:'/lite/trailer-check',body:{trailers}});
+    }
     if (parts[2] === 'group') return method === 'PATCH' ? groups.change(id, prof, body.action, body.otherId) : groups.group(id, prof);
     if (parts[2] === 'franchise') {
       let result = franchises.get(id, prof);
@@ -349,12 +427,27 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
     if (q.cached === '1') return catalog.detail(id, prof);
     const cached = db.get('SELECT 1 FROM source_episode_snapshots WHERE media_id=?', id);
     await sources.detail(id);
-    await tmdb.ensureDetail(id, cached ? 0 : 5000);
+    await tmdb.ensureDetail(id, cached ? 0 : 5000, true);
     return { ...catalog.detail(id, prof), refreshing: sources.detailRefreshing(id) };
   }
   if (p === '/metadata/status') return { tmdb: tmdb.enabled };
   if (p === '/genres') return [...new Set(catalog.cards(prof, q.type as any).flatMap(c => c.genres ?? []))].sort();
   if (p === '/search') return catalog.search(prof, q.q ?? '');
+  if (p === '/watchlist/refresh-one') {
+    db.db.exec('CREATE TABLE IF NOT EXISTS lite_watchlist_refresh(media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, attempted INTEGER NOT NULL)');
+    const now = Date.now();
+    const rows = db.all(`SELECT m.id,MAX(p.updated_at) AS watched FROM watchlist w JOIN media m ON m.id=w.media_id
+      JOIN source_media sm ON sm.media_id=m.id JOIN source_entries s ON s.id=sm.source_id
+      JOIN episodes e ON e.media_id=m.id JOIN progress p ON p.episode_id=e.id AND p.profile_id=w.profile_id
+      LEFT JOIN lite_watchlist_refresh r ON r.media_id=m.id
+      WHERE w.profile_id=? AND m.type!='movie' AND s.live=0 AND s.enabled=1 AND (p.position>0 OR p.completed=1)
+      AND sm.detail_at<? AND COALESCE(r.attempted,0)<? GROUP BY m.id ORDER BY watched DESC,m.id LIMIT 20`,prof,now-6*3600_000,now-30*60_000);
+    const candidate = catalog.kids.filter(rows,prof)[0];
+    if (!candidate) return {checked:false};
+    db.run('INSERT OR REPLACE INTO lite_watchlist_refresh VALUES(?,?)',candidate.id,now);
+    await sources.detail(candidate.id).catch(()=>{});
+    return {checked:true};
+  }
   if (p === '/watchlist') return watchlistUpdates(db, groups.saved(prof), prof, q.sort);
   if (parts[0] === 'watchlist' && parts[2] === 'group') {
     if (!q.savedEdition) throw new ApiFailure(400, 'missing-saved-edition');
@@ -394,7 +487,11 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
       if (q.sessionId && sessions.get(q.sessionId)?.episodeId !== id) throw new ApiFailure(409, 'playback-session-expired');
       const duration = Number(q.duration);
       if (!Number.isFinite(duration) || duration < 60 || duration > 86400) return { markers: null, status: 'unavailable' };
-      if (playbackMediaType(db, ep.media_id, ep.type) !== 'anime' || duration <= 0) return { markers: null };
+      if (playbackMediaType(db, ep.media_id, ep.type) !== 'anime') {
+        if (!q.sessionId || db.settings(prof).generalSkipEnabled === false) return {markers:null,status:'unsupported'};
+        const markers = await providers.markers.get(id,q.sessionId,duration);
+        return {markers,status:markers?'ready':'unavailable'};
+      }
       const query = subtitleQuery(db, ep);
       const api = new AniSkipClient({ cache: {
         get: async (key: string) => { const row = db.get('SELECT * FROM enrichment_cache WHERE key=?', key); return row ? { value: JSON.parse(row.payload), expiresAt: row.expires_at } : undefined; },
@@ -486,7 +583,7 @@ async function dispatch(path: string, method: string, body: any, pid: string | n
     const lines = batch.length ? batch : nextBatch(doc.lines, job.output, 0, config.translation.batchSize);
     if (!lines.length) { job.state = 'completed'; saveJob(job); return null; }
     job.state = 'running'; job.revision++; saveJob(job);
-    return { lines, context: { title: episode(job.episode).original_title, sourceLanguage: job.sourceLanguage }, interval: config.translation.requestIntervalMs, retryCount: config.translation.retryCount, keyCount: config.translation.keys?.length ?? 1 };
+    return { lines, model:job.model, endpoint:job.endpoint, context: { title: episode(job.episode).original_title, sourceLanguage: job.sourceLanguage }, interval: config.translation.requestIntervalMs, retryCount: config.translation.retryCount, keyCount: config.translation.keys?.length ?? 1 };
   }
   if (p === '/lite/job/commit') {
     const job = getJob(body.id, prof); if (job.state === 'cancelled') return null;
@@ -516,10 +613,15 @@ self.onmessage = ({ data }) => {
     try {
       inRequest = true;
       await initialize(data.state, data.actor, data.config);
-      if (data.cloudShared && data.cloudShared.revision !== shared.revision) { applyShared(data.cloudShared.value); shared = data.cloudShared; sharedBaseline = JSON.stringify(sharedValue()); }
+      if (data.cloudShared && data.cloudShared.revision !== shared.revision) {
+        const pending = data.path === '/lite/shared-accepted' ? undefined : shared.pending;
+        const value = rebaseShared(shared.value,pending,data.cloudShared.value);
+        applyShared(value); shared = {...data.cloudShared,...(pending ? {pending:value} : {})};
+        sharedBaseline = JSON.stringify(sharedValue());
+      }
       if (data.cloudSync) { applyRows(data.cloudSync.rows); syncState.revision = data.cloudSync.revision; syncState.protocol = data.cloudSync.protocol ?? 1; }
       const before = actor.role === 'admin' ? sharedBaseline : '';
-      const result = ['/lite/sync-state','/lite/checkpoint'].includes(data.path) ? null : await dispatch(data.path, data.method ?? 'GET', data.body ?? {}, data.profile);
+      const result = ['/lite/sync-state','/lite/shared-accepted','/lite/checkpoint'].includes(data.path) ? null : await dispatch(data.path, data.method ?? 'GET', data.body ?? {}, data.profile);
       collectChanges();
       const value = actor.role === 'admin' ? sharedValue() : shared.value;
       if (actor.role === 'admin' && JSON.stringify(value) !== before) shared.pending = value;

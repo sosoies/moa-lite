@@ -26,12 +26,12 @@ async function withFiles<T>(account: string, mode: IDBTransactionMode, use: (sto
 }
 
 /** Only the chosen, converted file enters the local cache. The raw archive never does. */
-export function cacheSelectedUpload(track: SubtitleTrack) {
+export function cacheSelectedUpload(track: SubtitleTrack, episodeId?: string) {
   const blob = imports.get(track), account = stored('moa-lite.account'), profile = stored('moa.profile');
   if (!blob || !track.choiceId || !account || !profile || blob.size > 10 * 1024 * 1024) return;
   const key = JSON.stringify([profile, track.choiceId]);
   return withFiles(account, 'readwrite', store => {
-    store.put({ key, blob, label: track.label, format: track.format, saved: Date.now() }, key);
+    store.put({ key, blob, episodeId, label: track.label, format: track.format, saved: Date.now() }, key);
     const all = store.getAll();
     all.onsuccess = () => {
       let bytes = 0, count = 0;
@@ -59,4 +59,21 @@ export function forgetSubtitleFiles(account: string) {
     const request = indexedDB.deleteDatabase(databaseName(account));
     request.onsuccess = request.onerror = () => resolve();
   });
+}
+
+export async function localUploadShelf() {
+  const account = stored('moa-lite.account'), profile = stored('moa.profile');
+  if (!account || !profile) return [];
+  return withFiles<Array<{id: string; label: string; format: 'vtt' | 'ass'; episodeId?: string}>>(account,'readonly',(store,done) => {
+    const request = store.getAll();
+    request.onsuccess = () => done(request.result.flatMap(row => {
+      const [owner, id] = JSON.parse(row.key);
+      return owner === profile ? [{id,label:row.label,format:row.format,episodeId:row.episodeId}] : [];
+    }));
+  });
+}
+
+export async function removeLocalUpload(choiceId: string) {
+  const account = stored('moa-lite.account'), profile = stored('moa.profile');
+  if (account && profile) await withFiles(account,'readwrite',store => { store.delete(JSON.stringify([profile,choiceId])); });
 }

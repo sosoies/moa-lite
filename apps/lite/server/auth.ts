@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { SqliteDatabase } from '../sqlite.js';
 import type { DocumentStore } from './documents.js';
 import { createAuthServer as upstreamAuth } from '../../../deploy/auth/server.mjs';
-import { migrateAccounts as migrate, deviceName, observeSession, SEEN_INTERVAL_MS } from '../../../deploy/auth/accounts.mjs';
+import { accountView, migrateAccounts as migrate, deviceName, observeSession, SEEN_INTERVAL_MS } from '../../../deploy/auth/accounts.mjs';
 const require = createRequire(import.meta.url);
 let sqlPromise: ReturnType<typeof initSqlJs> | undefined;
 export function sqlite() {
@@ -16,12 +16,13 @@ export function sqlite() {
 export async function authDatabase(encoded?: string) {
   const db = new SqliteDatabase(await sqlite(), encoded ? Buffer.from(encoded, 'base64') : undefined);
   (migrate as any)(db, { users: [] }, Date.now);
+  db.exec('CREATE TABLE IF NOT EXISTS profile_access(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, state TEXT NOT NULL)');
   return db;
 }
 export function sessionToken(req: IncomingMessage) {
   return /(?:^|;\s*)(?:__Host-)?moa_session=([\w-]{43})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
 }
-const sessionRows = `SELECT a.id,a.username,a.role,a.session_days,s.token_hash,s.expires,s.remember,s.refreshed,d.name,d.last_seen
+const sessionRows = `SELECT a.id,a.username,a.role,a.permissions,a.session_days,EXISTS(SELECT 1 FROM profile_access p WHERE p.account_id=a.id) AS profile_gate,s.token_hash,s.expires,s.remember,s.refreshed,d.name,d.last_seen
   FROM accounts a JOIN sessions s ON s.account_id=a.id LEFT JOIN session_devices d ON d.token_hash=s.token_hash WHERE a.disabled=0`;
 const day = 86_400_000;
 function due(session: any, agent: string | undefined, now: number) {
@@ -94,7 +95,7 @@ export async function authenticate(store: DocumentStore, req: IncomingMessage, c
       } finally { db.close(); }
     }
   }
-  return { id: session.id, username: session.username, role: session.role };
+  return { ...accountView(session), profileGate: Boolean(session.profile_gate) };
 }
 
 class BufferedResponse {

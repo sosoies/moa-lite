@@ -14,6 +14,13 @@ if (createHash('sha256').update(await readFile(nativeBinary)).digest('hex') !== 
 await chmod(nativeBinary, 0o755);
 const output = join(root, 'apps/web/public/runtime'); await mkdir(output, { recursive: true });
 await mkdir(join(root, 'apps/web/public/install'), { recursive: true });
+const officialDir = join(output,'official');
+await mkdir(officialDir,{recursive:true});
+for (const id of ['anime-schedule','trending-titles','title-people','release-calendar','watchlist-news','korean-boxoffice','title-reviews']) {
+  const dir = join(root,'plugins',id);
+  const [manifest,script] = await Promise.all([readFile(join(dir,'manifest.json'),'utf8'),readFile(join(dir,'plugin.js'),'utf8')]);
+  await writeFile(join(officialDir,id+'.json'),JSON.stringify({...JSON.parse(manifest),script}));
+}
 await copyFile(require.resolve('sql.js/dist/sql-wasm.wasm'), join(output, 'sql-wasm.wasm'));
 await copyFile(require.resolve('@jitl/quickjs-wasmfile-release-sync/wasm'), join(output, 'quickjs.wasm'));
 const client = (file: string) => join(root, 'apps/lite/client', file);
@@ -27,7 +34,7 @@ await build({ entryPoints: [client('subtitle-import-worker.ts')], outfile: join(
 const browserPlugin = { name: 'moa-browser-host', setup(builder: any) {
   builder.onResolve({ filter: /^node:/ }, ({ path }: any) => ({ path: client(path === 'node:crypto' ? 'crypto.ts' : path === 'node:timers/promises' ? 'timers.ts' : 'platform.ts') }));
   builder.onResolve({ filter: /^@moa\/(?:extensions|subtitles-ko)$/ }, ({ path }: any) => ({ path: client(path === '@moa/extensions' ? 'extensions.ts' : 'subtitles.ts') }));
-  builder.onResolve({ filter: /^\.\/util\.js$/ }, ({ importer }: any) => importer.includes('apps/server/src') ? { path: client('util.ts') } : undefined);
+  builder.onResolve({ filter: /^\.\.?\/util\.js$/ }, ({ importer }: any) => importer.includes('apps/server/src') ? { path: client('util.ts') } : undefined);
   builder.onResolve({ filter: /^\.\/apk-bridge\.js$/ }, () => ({ path: client('apk.ts') }));
   builder.onResolve({ filter: /^\.\/http\.js$/ }, ({ importer }: any) => importer.includes('packages/extensions/src/repository') ? { path: client('extensions.ts') } : undefined);
 } };

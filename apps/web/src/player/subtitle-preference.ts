@@ -1,6 +1,23 @@
 import type { SubtitleTrack } from '@moa/shared';
 import { api, currentProfileId } from '../lib/api';
 
+type MemoryWindow = {cutoff: number; cleared: number};
+const timestamps = new Map<string,number>();
+function stampMemory(key: string) {
+  const at = Date.now();
+  try { localStorage.setItem(key+'.at',String(at)); timestamps.delete(key); } catch { timestamps.set(key,at); }
+}
+function rememberedIn(key: string, window?: MemoryWindow) {
+  if (!window) return true;
+  try {
+    const at = timestamps.get(key) ?? Number(localStorage.getItem(key+'.at'));
+    if (at) return at > window.cutoff;
+    if (window.cleared) return false;
+    // Previous versions stored no timestamp. Give an existing local choice one retention period.
+    if (localStorage.getItem(key) !== null) stampMemory(key);
+    return true;
+  } catch { return (timestamps.get(key) ?? 0) > window.cutoff; }
+}
 type SubtitlePreference = Pick<SubtitleTrack, 'id' | 'choiceId' | 'source' | 'label' | 'lang' | 'format'> & { episodeId: string; automatic?: boolean };
 function preferenceKey(prefix: string, id: string) {
   const profile = currentProfileId();
@@ -21,8 +38,9 @@ function preferenceKey(prefix: string, id: string) {
 }
 const choiceKey = (episodeId: string) => preferenceKey('moa.subtitleChoice:', episodeId);
 const choices = new Map<string, SubtitlePreference | null>();
-export function subtitlePreference(episodeId: string): SubtitlePreference | null | undefined {
+export function subtitlePreference(episodeId: string, window?: MemoryWindow): SubtitlePreference | null | undefined {
   const key = choiceKey(episodeId);
+  if (!rememberedIn(key,window)) return undefined;
   if (choices.has(key)) return choices.get(key);
   try {
     const raw = localStorage.getItem(key);
@@ -41,6 +59,7 @@ export function rememberSubtitle(episodeId: string, track: SubtitleTrack | null,
   const previous = subtitlePreference(episodeId);
   const value = track ? { id: track.id, choiceId: track.choiceId, automatic, source: track.source, label: track.label, lang: track.lang, format: track.format, episodeId: originEpisodeId ?? (previous?.id === track.id ? previous.episodeId : episodeId) } : null;
   const key = choiceKey(episodeId);
+  stampMemory(key);
   try { localStorage.setItem(key, JSON.stringify(value)); choices.delete(key); } catch { choices.set(key, value); }
   if (!automatic) publishSubtitleChoice(episodeId, track);
 }
@@ -63,13 +82,15 @@ export async function restoreSubtitle(episodeId: string, tracks: SubtitleTrack[]
 const key = (mediaId: string) => preferenceKey('moa.subtitlesOff:', mediaId);
 // Preserve the choice for this app session even when browser storage is unavailable.
 const fallback = new Map<string, boolean>();
-export function subtitlesOffForTitle(mediaId: string): boolean {
+export function subtitlesOffForTitle(mediaId: string, window?: MemoryWindow): boolean {
   const id = key(mediaId);
+  if (!rememberedIn(id,window)) return false;
   if (fallback.has(id)) return fallback.get(id)!;
   try { return localStorage.getItem(id) === '1'; } catch { return fallback.get(id) ?? false; }
 }
 export function rememberSubtitlesOff(mediaId: string, off: boolean) {
   const id = key(mediaId);
+  stampMemory(id);
   try {
     if (off) localStorage.setItem(id, '1'); else localStorage.removeItem(id);
     fallback.delete(id);
@@ -77,10 +98,21 @@ export function rememberSubtitlesOff(mediaId: string, off: boolean) {
 }
 
 /** Timing is specific to this profile, episode and browser. Old title offsets are not inherited. */
-const offsetKey = (episodeId: string) => `moa.episodeSubtitleOffset:${JSON.stringify([localStorage.getItem('moa-lite.account'), currentProfileId(), episodeId])}`;
-export function subtitleOffsetForEpisode(episodeId: string): number {
-  try { const value = Number(localStorage.getItem(offsetKey(episodeId))); return Number.isFinite(value) ? Math.max(-600, Math.min(600, value)) : 0; } catch { return 0; }
+export const subtitleOffsetKey = (episodeId: string) => `moa.episodeSubtitleOffset:${JSON.stringify([localStorage.getItem('moa-lite.account'), currentProfileId(), episodeId])}`;
+export function manualSubtitleOffset(episodeId: string): number | undefined {
+  try {
+    const raw = localStorage.getItem(subtitleOffsetKey(episodeId));
+    const value = raw === null || !raw.trim() ? NaN : Number(raw);
+    return Number.isFinite(value) ? Math.max(-600, Math.min(600, value)) : undefined;
+  } catch { return undefined; }
 }
-export function rememberSubtitleOffset(episodeId: string, seconds: number) {
-  try { localStorage.setItem(offsetKey(episodeId), String(Math.max(-600, Math.min(600, seconds)))); } catch {}
+export function subtitleOffsetForEpisode(episodeId: string): number {
+  return manualSubtitleOffset(episodeId) ?? 0;
+}
+export function rememberSubtitleOffset(episodeId: string, seconds?: number) {
+  try {
+    if (seconds === undefined) localStorage.removeItem(subtitleOffsetKey(episodeId));
+    else localStorage.setItem(subtitleOffsetKey(episodeId), String(Math.max(-600, Math.min(600, seconds))));
+    return true;
+  } catch { return false; }
 }

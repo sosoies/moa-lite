@@ -118,13 +118,13 @@ function playback(episodeId: string): PlaybackSession {
 let tmdbConfig: { configured: boolean; source: string; credentialType: string | null; hasSavedCredential: boolean } = { configured: false, source: "none", credentialType: null, hasSavedCredential: false };
 let remoteAt = 0;
 let remote: any = { mode: "off", state: "off", url: null, urls: [], loginUrl: null, funnel: false, lastError: null, externallyManaged: false, available: true, desiredEnabled: false, gatewayServiceUrl: "http://moa-gateway:8080", warning: null, config: { mode: "off", publicHostname: "", funnel: false, cloudflareToken: null, tailscaleAuthKey: null } };
-let translationConfig: TranslationConfig = { configured: false, enabled: false, model: "gemini-flash-latest", batchSize: 120, requestIntervalMs: 1000, retryCount: 2, keys: [] };
+let translationConfig: TranslationConfig = { provider: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", configured: false, enabled: false, model: "gemini-flash-latest", batchSize: 120, requestIntervalMs: 1000, retryCount: 2, keys: [] };
 // Secrets stay here; the config only carries masked labels. A key containing "fail" fails jobs, "bad" fails validation.
 let translationSecrets: Array<{ id: string; secret: string }> = [];
 const activeKey = () => translationSecrets.find(item => !item.secret.includes("bad"))?.secret ?? "";
 const mask = (secret: string) => `${secret.slice(0, 4)}…${secret.slice(-4)}`;
 function setSecrets(next: typeof translationSecrets) {
-  translationSecrets = next.slice(0, 8);
+  translationSecrets = next.slice(0, 20);
   const keys = translationSecrets.map(item => ({ id: item.id, label: mask(item.secret) }));
   translationConfig = { ...translationConfig, keys, configured: keys.length > 0, enabled: translationConfig.enabled && keys.length > 0 };
 }

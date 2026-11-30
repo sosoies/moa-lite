@@ -1,3 +1,4 @@
+import { ProfileEntry } from './components/ProfileAccess';
 import { AboutPage } from './pages/AboutPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
 import { ConnectorPage } from './pages/ConnectorPage';
@@ -5,18 +6,15 @@ import { RemoteAccessPage } from './pages/RemoteAccessPage';
 import { useBrowsingPosition } from "./lib/browsing-position";
 import { installPlaybackFullscreen } from "./lib/playback-fullscreen";
 import { installRemoteNavigation } from "./lib/remote";
-import { StrictMode, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, StrictMode, useEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter, Navigate, Outlet, RouterProvider, useNavigate, useParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AppShell } from "./components/AppShell";
 import { GenrePage, HomePage } from "./pages/HomePage";
-import { PlayRedirect, TitlePage } from "./pages/TitlePage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { HistoryPage, MePage, MyListPage, SearchPage } from "./pages/ListPages";
-import { LibraryPage, SettingsPage } from "./pages/AdminPages";
 import { SourcesPage, SourceBrowsePage } from "./pages/SourcesPage";
-import { WatchPage } from "./pages/WatchPage";
 import { AccountsPage } from "./pages/AccountsPage";
 import { refreshCachedCatalog, useMe } from "./api/queries";
 import { EmptyState } from "./components/ui";
@@ -26,6 +24,13 @@ import "./styles/base.css";
 import "./styles/components.css";
 import "./styles/pages.css";
 import "./styles/player.css";
+
+const TitlePage = lazy(() => import('./pages/TitlePage').then(m => ({ default: m.TitlePage })));
+const PlayRedirect = lazy(() => import('./pages/TitlePage').then(m => ({ default: m.PlayRedirect })));
+const SettingsPage = lazy(() => import('./pages/AdminPages').then(m => ({ default: m.SettingsPage })));
+const LibraryPage = lazy(() => import('./pages/AdminPages').then(m => ({ default: m.LibraryPage })));
+const WatchPage = lazy(() => import('./pages/WatchPage').then(m => ({ default: m.WatchPage })));
+const loadingPage = <p className="page-pad" role="status">불러오는 중…</p>;
 
 if (import.meta.env.VITE_MOCK === "1") {
   const { installMockApi } = await import("./api/mock");
@@ -69,7 +74,8 @@ function RequireProfile({ children }: { children: ReactNode }) {
     window.addEventListener("moa:profile-required", onRequired);
     return () => window.removeEventListener("moa:profile-required", onRequired);
   }, [navigate]);
-  return currentProfileId() ? <>{children}</> : <Navigate to="/profiles" replace />;
+  if (!currentProfileId()) return <Navigate to="/profiles" replace />;
+  return import.meta.env.VITE_MOA_LITE === '1' ? <ProfileEntry>{children}</ProfileEntry> : <>{children}</>;
 }
 
 function RequireAdmin({ children }: { children: ReactNode }) {
@@ -90,8 +96,8 @@ function BrowsingLayout() {
 
 const router = createBrowserRouter([{ element: <BrowsingLayout />, children: [
   { path: "/profiles", element: <ProfilesPage /> },
-  { path: "/watch/:episodeId", element: <RequireProfile><WatchPage /></RequireProfile> },
-  { path: "/play/:id", element: <RequireProfile><PlayRedirect /></RequireProfile> },
+  { path: "/watch/:episodeId", element: <RequireProfile><Suspense fallback={<div className="player-boot" role="status" aria-label="불러오는 중" />}><WatchPage /></Suspense></RequireProfile> },
+  { path: "/play/:id", element: <RequireProfile><Suspense fallback={loadingPage}><PlayRedirect /></Suspense></RequireProfile> },
   {
     element: <RequireProfile><AppShell /></RequireProfile>,
     children: [
@@ -105,18 +111,18 @@ const router = createBrowserRouter([{ element: <BrowsingLayout />, children: [
       { path: "/series/genre/:genre", element: <GenreRoute type="series" /> },
       { path: "/movies/genre/:genre", element: <GenreRoute type="movie" /> },
       { path: "/anime/genre/:genre", element: <GenreRoute type="anime" /> },
-      { path: "/title/:id", element: <TitlePage /> },
+      { path: "/title/:id", element: <Suspense fallback={loadingPage}><TitlePage /></Suspense> },
       { path: "/search", element: <SearchPage /> },
       { path: "/my-list", element: <MyListPage /> },
       { path: "/history", element: <HistoryPage /> },
       { path: "/sources", element: <RequireAdmin><SourcesPage /></RequireAdmin> },
       { path: "/sources/:id", element: <SourceBrowsePage /> },
-      { path: "/library", element: import.meta.env.VITE_MOA_LITE === '1' ? <Navigate to="/" replace /> : <RequireAdmin><LibraryPage /></RequireAdmin> },
+      { path: "/library", element: import.meta.env.VITE_MOA_LITE === '1' ? <Navigate to="/" replace /> : <RequireAdmin><Suspense fallback={loadingPage}><LibraryPage /></Suspense></RequireAdmin> },
       { path: "/remote-access", element: import.meta.env.VITE_MOA_LITE === '1' ? <Navigate to="/" replace /> : <RequireAdmin><RemoteAccessPage /></RequireAdmin> },
       { path: "/accounts", element: <AccountsPage /> },
       { path: "/about", element: <AboutPage /> },
-      { path: "/settings", element: <SettingsPage /> },
-      { path: "/settings/tabs", element: <SettingsPage /> },
+      { path: "/settings", element: <Suspense fallback={loadingPage}><SettingsPage /></Suspense> },
+      { path: "/settings/tabs", element: <Suspense fallback={loadingPage}><SettingsPage /></Suspense> },
       { path: "/settings/connector", element: import.meta.env.VITE_MOA_LITE === '1' ? <ConnectorPage /> : <Navigate to="/settings" replace /> },
       { path: "/settings/diagnostics", element: import.meta.env.VITE_MOA_LITE === '1' ? <RequireAdmin><DiagnosticsPage /></RequireAdmin> : <Navigate to="/settings" replace /> },
       { path: "/me", element: <MePage /> },

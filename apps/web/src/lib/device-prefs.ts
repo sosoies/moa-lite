@@ -14,6 +14,7 @@ function normalize(value: unknown): Partial<DeviceSettings> {
     if (key in limits) return v === null && ['subtitleScale','subtitleShadow','subtitleOutline'].includes(key) || typeof v === 'number' && Number.isFinite(v) && v >= limits[key][0] && v <= limits[key][1];
     if (key === 'playerShortcuts') return isPlayerShortcuts(v);
     if (key === 'holdSpeed') return [1.25,1.5,2,2.5,3].includes(v as number);
+    if (key === 'subtitleStep') return [1,5,10].includes(v as number);
     if (key === 'subtitleSize') return ['small','medium','large','xlarge'].includes(String(v));
     if (key === 'subtitleBackground') return ['original','none','soft','solid'].includes(String(v));
     return key === 'seekStep' ? [5,10,15,30].includes(v as number) : typeof v === 'boolean';

@@ -39,3 +39,12 @@ export async function importSubtitleFile(file: File, signal: AbortSignal): Promi
       new Blob([file.content], { type: file.format === 'ass' ? 'text/x-ssa' : 'text/vtt' })));
   } finally { worker.terminate(); }
 }
+
+export function saveSubtitleBlob(blob: Blob, name: string, format: SubtitleTrack['format']) {
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url;
+  const cleaned = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').replace(/\.(?:vtt|ass|srt|smi)$/i,'').slice(0,160);
+  link.download = (cleaned || '자막') + '.' + format;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url),1000);
+}

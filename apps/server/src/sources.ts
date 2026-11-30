@@ -16,6 +16,8 @@ const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(p
 const text = (value: unknown, max = 500) => typeof value === 'string' ? value.slice(0, max) : '';
 const webUrl = (value: unknown, base: string) => { try { if (!text(value, 8192)) return undefined; const u = new URL(text(value, 8192), base || undefined); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : undefined; } catch { return undefined; } };
 export class Sources {
+  saveDevicePreferences?: (id:string, changes:PreferenceValues)=>void;
+  resolvePreferences = async (_id:string, stored:PreferenceValues): Promise<PreferenceValues> => stored;
   private removing = new Set<string>();
   private reading = new Map<string, Set<Promise<unknown>>>();
   private async trackRead<T>(id:string, task:()=>Promise<T>):Promise<T> {
@@ -221,7 +223,7 @@ export class Sources {
       });
       const fetched = await this.fetchCode(entry, this.abort.signal, this.proxy());
       // Validate the new guest before replacing a working installation. No listing or playback request is made.
-      await this.runtime({entry,source:fetched.source,preferences:JSON.parse(row.preferences),action:'filters',outboundProxy:this.proxy(),signal:this.abort.signal});
+      await this.runtime({entry,source:fetched.source,preferences:await this.resolvePreferences(id,JSON.parse(row.preferences)),action:'filters',outboundProxy:this.proxy(),signal:this.abort.signal});
       this.db.transaction(() => {
         if(row.code && (row.sha256 !== fetched.sha256 || JSON.parse(row.installed_entry).version !== entry.version)) this.db.run('INSERT OR REPLACE INTO source_backups VALUES(?,?,?,?,?)',id,row.installed_entry,row.code,row.sha256 || '',row.preferences);
         this.identities.sync(id,JSON.parse(row.installed_entry || row.entry).baseUrl);
@@ -275,7 +277,7 @@ export class Sources {
     this.invalidate(id); return this.list().find(s => s.id === id)!;
   }
   private async call(id: string, action: string, params: Record<string, unknown> = {}) {
-    const r = this.row(id), preferences: PreferenceValues = JSON.parse(r.preferences);
+    const r = this.row(id), preferences = await this.resolvePreferences(id,JSON.parse(r.preferences));
     const entry = JSON.parse(r.installed_entry || r.entry);
     const operation = action === 'list' ? (params.mode === 'search' || params.query ? 'search' : 'list') : action === 'detail' || action === 'videos' || action === 'filters' ? action : undefined;
     if (entry.format === 'aniyomi-apk') return this.serial('apk:'+r.repository+':'+entry.package.pkg, async () => {
@@ -289,7 +291,9 @@ export class Sources {
     if(['list','detail','videos'].includes(action)) this.recordHealth(id,true,action);
     // Calls have independent guest processes. Commit only their delta against current storage;
     // another lane may have finished since this invocation read its preferences snapshot.
-    this.db.transaction(() => {
+    if (this.saveDevicePreferences) {
+      if (Object.keys(result.changes ?? {}).length) this.saveDevicePreferences(id,result.changes);
+    } else this.db.transaction(() => {
       const latest = JSON.parse(this.row(id).preferences);
       const updated = trimPreferenceState({ ...latest, ...result.changes }, Object.keys(result.changes ?? {}));
       validatePreferenceState(updated);
@@ -315,7 +319,7 @@ export class Sources {
         const state = { ...JSON.parse(this.row(id).preferences), ...changes }; validatePreferenceState(state);
         this.db.run('UPDATE source_entries SET preferences=? WHERE id=?', JSON.stringify(state), id); this.invalidate(id);
       }
-      const state = JSON.parse(this.row(id).preferences);
+      const state = await this.resolvePreferences(id,JSON.parse(this.row(id).preferences));
       return schema.map(p => { const v = state[p.key] ?? p.value; return { ...p, value: p.secret ? undefined : v, configured: p.secret ? Boolean(v) : undefined }; });
     });
   }
@@ -471,7 +475,9 @@ export class Sources {
     const observed = this.db.get('SELECT episode_ids FROM source_episode_snapshots WHERE media_id=?', id);
     if (mapping.detail_at > 0 && hasEpisodes || observed?.episode_ids != null) this.reads.prime(mapping.source_id,cacheKey,hasEpisodes,mapping.detail_at);
     const policy = this.catalog.details.policy(id);
-    return this.reads.read(mapping.source_id,cacheKey,{freshMs:policy.freshMs,staleMs:Infinity,emptyStaleMs:Infinity,
+    // A reset keeps episode rows for fallback but explicitly invalidates their navigation URLs.
+    // Finish the replacement detail before a caller can use an address from the old generation.
+    return this.reads.read(mapping.source_id,cacheKey,{freshMs:policy.freshMs,staleMs:Infinity,emptyStaleMs:Infinity,background:mapping.detail_at>0,
       empty:value=>value===false || (value===true && !hasEpisodes),force},(current,background)=>this.serial(mapping.source_id, async () => {
       current();const row = this.row(mapping.source_id);
       const entry = JSON.parse(row.installed_entry || row.entry);

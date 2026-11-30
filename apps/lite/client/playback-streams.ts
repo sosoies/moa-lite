@@ -1,8 +1,9 @@
+import { browserEdl } from './browser-edl.js';
 import { isInlineHls } from '../../server/src/inline-hls.js';
 import { preferredResolutionIndex, type Settings } from '@moa/shared';
 import { ApiFailure } from '../domain.js';
 
-type Video = { url: string; quality?: string };
+type Video = { url: string; quality?: string; audios?: Array<{file: string; label: string}>; headers?: Record<string,string> };
 function https(value: string): string | undefined {
   try {
     const url = new URL(value);
@@ -76,11 +77,14 @@ function sourceVideoHeight(label: unknown): number | undefined {
 export function selectPlaybackStream<T extends Video>(videos: T[], requested?: string, preference?: Settings['preferredQuality']) {
   if (!videos.length) throw new ApiFailure(502, 'source-no-videos');
   const playable = videos.flatMap((video, index) => {
-    const url = directVideoUrl(video.url);
+    const whole = directVideoUrl(video.url);
+    const needsTimeline = !!video.audios?.length || !whole && video.url.startsWith('edl://');
+    const edl = needsTimeline && !Object.keys(video.headers ?? {}).length ? browserEdl(video.url, video.audios) : undefined;
+    const url = needsTimeline ? edl?.streams.find(s => s.type !== 'audio')?.segments[0].url : whole;
     if (!url) return [];
     const height = sourceVideoHeight(video.quality);
     const stream = { id: String(index), label: video.quality || `서버 ${index + 1}`, ...(height && { height }) };
-    return [{ item: { ...video, url }, stream }];
+    return [{ item: { ...video, url, ...(edl && {edl}) }, stream }];
   });
   if (!playable.length) throw new ApiFailure(502, 'source-no-playable-video');
   const selected = requested === undefined

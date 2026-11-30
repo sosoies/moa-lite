@@ -1,3 +1,6 @@
+import { subtitleMemory } from '../client/subtitle-memory.js';
+import { saveSubtitleChoice } from '../client/viewer-state.js';
+import { subtitleLibrary } from '../client/subtitle-library.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
@@ -78,4 +81,47 @@ test('legacy bodies acquire an owner only from the matching content choice',asyn
     assert(!savedOnlineSubtitles(db,groups,'p','origin-ep').some(row=>row.id==='unclaimed'));
     assert(savedOnlineSubtitles(db,groups,'other','origin-ep').some(row=>row.id==='unclaimed'));
   } finally {await close();}
+});
+
+test('device subtitle shelf limits export and deletion to visible profile-owned tracks',async()=>{
+  const fixture=await setup(), {db}=fixture;
+  try {
+    onlineSubtitleOwners(db);
+    db.run('CREATE TABLE lite_jobs(id TEXT PRIMARY KEY,profile TEXT,episode TEXT,payload TEXT)');
+    db.run("INSERT INTO online_subtitles VALUES('track','origin-ep','Creator','https://fixture.test/credit','vtt',?,'hash','ignored',0)",content);
+    claimOnlineSubtitle(db,'p','track',choice);
+    const job={content,output:{0:'translated'},state:'running'};
+    db.run("INSERT INTO lite_jobs VALUES('t','p','origin-ep',?)",JSON.stringify(job));
+    const lib=(profile:string,tail:string[]=[],method='GET',visible=true): any =>subtitleLibrary(db,profile,()=>{if(!visible)throw new Error('restricted');},['subtitle-library',...tail],method,()=>({track:{__content:'translated',format:'vtt'}}));
+    assert.equal(lib('p').length,2);
+    assert.deepEqual(lib('other'),[]);
+    assert.deepEqual(lib('p',[],'GET',false),[]);
+    assert.equal(lib('p',['online','track']).content,content);
+    assert.throws(()=>lib('other',['online','track'],'DELETE'));
+    assert.throws(()=>lib('p',['translation','t'],'DELETE'),/translation-running/);
+    assert.equal(lib('p',['translation','t']).content,'translated');
+    db.run("UPDATE lite_jobs SET payload=? WHERE id='t'",JSON.stringify({...job,state:'completed'}));
+    lib('p',['translation','t'],'DELETE');lib('p',['online','track'],'DELETE');
+    assert.deepEqual(lib('p'),[]);
+    assert.equal(Object.hasOwn(syncSchema,'lite_jobs'),false);
+  }finally{await fixture.close();}
+});
+
+test('subtitle memory expires choices, preserves the other profile and blocks old migration after clear',async()=>{
+  const f=await setup(), {db}=f;
+  try {
+    db.run('CREATE TABLE IF NOT EXISTS subtitle_choices(profile_id TEXT,episode_id TEXT,choice TEXT,updated_at TEXT, PRIMARY KEY(profile_id,episode_id))');
+    const time=Date.now(), day=86400000;
+    db.run("INSERT INTO subtitle_choices VALUES('p','origin-ep','off',?)",new Date(time-8*day).toISOString());
+    db.run("INSERT INTO subtitle_choices VALUES('other','origin-ep','off',?)",new Date(time-8*day).toISOString());
+    db.run("INSERT INTO subtitle_choices VALUES('p','edition-ep','off',?)",new Date(time-day).toISOString());
+    assert.equal(subtitleMemory(db,'p','PATCH',7,time).count,1);
+    assert.equal(subtitleMemory(db,'p','DELETE',undefined,time).count,0);
+    assert.equal(subtitleMemory(db,'other','GET',undefined,time).count,1);
+    saveSubtitleChoice(db,'p','origin-ep','off',true);
+    assert.equal(subtitleMemory(db,'p','GET',undefined,time).count,0);
+    saveSubtitleChoice(db,'p','origin-ep','off',false);
+    assert.equal(subtitleMemory(db,'p','GET',undefined,time).count,1);
+    assert.throws(()=>subtitleMemory(db,'p','PATCH',0,time),/invalid-subtitle-retention/);
+  } finally {await f.close();}
 });

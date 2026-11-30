@@ -1,3 +1,5 @@
+import {setPluginIndex} from './plugin-index';
+import { catalogFetch } from './catalog-fetch';
 import { finishLoginSession, loginGeneration, requestSession } from '../../web/src/lib/login-session.js';
 import { translationRetry, translationDelay } from './translation-retry';
 import { materializeInline, releaseInline, releaseAllInline } from './inline-playback';
@@ -27,7 +29,7 @@ function scheduleSync(delay = 1500, force = true) {
 }
 export async function cloud(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal): Promise<any> {
   const generation = requestSession();
-  const response = await fetch('/api' + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, credentials: 'same-origin', signal });
+  const response = await fetch('/api' + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { ...(path === '/lite/config' ? {'X-Moa-Access-Version':'1'} : {}), ...(body === undefined ? {} : {'Content-Type':'application/json'}) }, credentials: 'same-origin', signal });
   if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
   if (response.status === 204) return;
   const value = await response.json();
@@ -47,6 +49,8 @@ async function ready() {
     channel?.postMessage({ activeAccountId: actor!.id });
     if (previous !== actor!.id) { const profile = localStorage.getItem(`moa-lite.profile.${actor!.id}`); if (profile) localStorage.setItem('moa.profile', profile); else localStorage.removeItem('moa.profile'); }
     config = await cloud('/lite/config'); configAt = Date.now();
+    const cached=await readState(actor!.id);
+    setPluginIndex(actor!.id,cached?.shared?.value?.plugins);
     await synchronize().catch(() => {});
   })().catch(error => { bootstrap = undefined; throw error; });
 }
@@ -55,6 +59,7 @@ async function serveHost(data: any, owner: Worker) {
   try {
     let value;
     if (data.method === 'api') value = await cloud(data.input.path, data.input.body, undefined, abort.signal);
+    else if (data.method === 'catalog-fetch') value = await catalogFetch(data.input, abort.signal);
     else if (data.method === 'http') {
       const installed = await connectorAvailable();
       if (installed) {
@@ -109,6 +114,7 @@ export async function synchronize(force = true): Promise<void> {
     for (let round = 0; round < 40; round++) {
       checkAccount();
       const { response, submitted } = await exchangeSyncBatch(state, account.id, Object.values(pending), body => cloud('/lite/sync', body));
+      if (response.pluginDelta && state?.shared?.value) response.shared={revision:response.pluginDelta.revision,value:{...state.shared.value,plugins:response.pluginDelta.plugins}};
       if (response.sharedDeferred) response.shared = await cloud('/lite/shared');
       checkAccount();
       const result = await command('/lite/sync-state', 'GET', {}, state, undefined, response, response.shared);
@@ -120,10 +126,14 @@ export async function synchronize(force = true): Promise<void> {
     }
     checkAccount();
     if (account.role === 'admin' && state.shared?.pending) {
-      await cloud('/lite/shared', { revision: state.shared.revision, value: state.shared.pending }, 'PUT');
+      const accepted = await cloud('/lite/shared', { revision: state.shared.revision, value: state.shared.pending }, 'PUT');
       sharedChanged = true;
-      state.shared = { revision: state.shared.revision + 1, value: state.shared.pending }; await writeState(account.id, state);
+      const result = await command('/lite/shared-accepted','GET',{},state,undefined,undefined,accepted);
+      state = result.state; await writeState(account.id,state);
     }
+    setPluginIndex(account.id,state.shared?.value?.plugins);
+    if(localStorage.getItem('moa-lite.pending-plugin-data.'+account.id))
+      void import('./plugin-storage').then(m=>m.reconcilePluginData(account.id,state.shared?.value?.plugins ?? [],cloud)).catch(()=>{});
     lastSync = state.syncedAt = Date.now(); await writeState(account.id, state);
     if (tables.size || sharedChanged) {
       const update = { accountId: account.id, tables: [...tables], sharedChanged };
@@ -183,7 +193,7 @@ function runTranslation(id: string, profile: string | null) {
       const step = await local('/lite/job/next', { id }, 'POST', abort.signal, profile); if (!step) break;
       let output, error;
       for (let attempt = 0; attempt <= step.retryCount; attempt++) {
-        try { output = await cloud('/lite/translate', { lines: step.lines, context: step.context }, 'POST', abort.signal); break; }
+        try { output = await cloud('/lite/translate', { lines: step.lines, context: step.context, model:step.model, endpoint:step.endpoint }, 'POST', abort.signal); break; }
         catch (failure: any) {
           error = failure.code ?? failure.message; if (abort.signal.aborted) return;
           if (failure.code === 'translation-busy') { attempt--; await translationDelay(Math.max(100, Math.min(60000, failure.retryAfter || 1000)), abort.signal); continue; }
@@ -198,13 +208,13 @@ function runTranslation(id: string, profile: string | null) {
     }
   }).catch(() => {}).finally(() => jobs.delete(id));
 }
-const remote = /^\/(?:me$|health$|lite\/|admin\/tmdb\/config|translation\/config|admin\/translation\/|admin\/accounts\/)/;
+const remote = /^\/(?:me$|health$|lite\/|admin\/(?:tmdb|catalog-providers)\/config|translation\/config|admin\/translation\/|admin\/accounts\/)/;
 export async function liteFetch(path: string, init: RequestInit): Promise<Response> {
   const profile = new Headers(init.headers).get(PROFILE_HEADER) ?? localStorage.getItem('moa.profile');
   try {
     const endpoint = path.replace(/^\/api/, '');
     if (endpoint.startsWith('/playback/') && init.method === 'DELETE') { releaseMedia(endpoint.split('/')[2]); releaseInline(endpoint.split('/')[2]); }
-    if (remote.test(endpoint)) {
+    if (remote.test(endpoint) && !endpoint.startsWith('/lite/plugin-data/')) {
       const generation = requestSession();
       const response = await fetch(path, init);
       if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
@@ -212,6 +222,7 @@ export async function liteFetch(path: string, init: RequestInit): Promise<Respon
         const current = await response.clone().json();
         if (generation !== requestSession()) throw new DOMException('Session changed', 'AbortError');
         if (current.id !== actor.id || current.role !== actor.role) { resetRuntime(); window.dispatchEvent(new Event('moa:profile-required')); }
+        else actor = current;
       }
       if (response.ok && init.method === 'PATCH' && endpoint.startsWith('/admin/')) configAt = 0;
       return response;
@@ -223,14 +234,28 @@ export async function liteFetch(path: string, init: RequestInit): Promise<Respon
       configAt = Date.now();
     }
     const method = init.method ?? 'GET', body = init.body ? JSON.parse(String(init.body)) : undefined;
+    const permission = endpoint === '/playback' && method === 'POST' ? 'video.watch'
+      : /^\/episodes\/[^/]+\/subtitles\/(?:jimaku\/)?translate$/.test(endpoint) && method === 'POST' ? 'subtitles.translate'
+      : /^\/episodes\/[^/]+\/subtitles\/online(?:\?|$)/.test(endpoint) ? 'subtitles.add' : null;
+    if (permission) {
+      const access = await cloud('/lite/access',{permission},'POST',init.signal ?? undefined);
+      if (actor) actor.permissions = access.permissions;
+    }
+    if (/^\/(?:plugins$|admin\/plugins(?:\/|$)|plugin-runtime(?:\/|$))/.test(endpoint)) {
+      const {pluginRequest} = await import('./plugin-runtime');
+      const value = await pluginRequest(endpoint,method,body,profile,actor!,cloud,
+        (path,data)=>local(path,data,'POST',init.signal ?? undefined,profile),
+        ()=>{ channel?.postMessage({accountId:actor!.id,pluginChanged:true}); scheduleSync(0); },init.signal ?? undefined);
+      return Response.json(value);
+    }
     const translationId = /^\/translations\/([^/?]+)$/.exec(endpoint)?.[1];
     if (method === 'DELETE' && translationId) jobs.get(translationId)?.abort();
     const value = await local(endpoint, body, method, init.signal ?? undefined, profile);
-    if (endpoint === '/playback' && value) { const inline = materializeInline(value); try { if (await prepareMedia(value.sessionId, inline?.url ?? value.url, inline?.headers ?? value.headers, value.mime, inline?.playlist)) value.transport = 'connector'; } catch { /* Direct playback remains available without connector permission. */ } }
+    if (endpoint === '/playback' && value && !value.edl) { const inline = materializeInline(value); try { if (await prepareMedia(value.sessionId, inline?.url ?? value.url, inline?.headers ?? value.headers, value.mime, inline?.playlist)) value.transport = 'connector'; } catch { /* Direct playback remains available without connector permission. */ } }
     if (endpoint.startsWith('/playback/') && method === 'DELETE') { releaseMedia(endpoint.split('/')[2]); releaseInline(endpoint.split('/')[2]); }
     if (value?.state && ['queued', 'running'].includes(value.state) && value.id) runTranslation(value.id, profile);
     if (endpoint === '/progress') scheduleSync(10000);
-    else if (method !== 'GET' && endpoint !== '/media/popular' && endpoint !== '/media/groups/resolve' && !/^\/sources\/[^/]+\/browse(?:\?|$)/.test(endpoint)) scheduleSync();
+    else if (method !== 'GET' && !endpoint.startsWith('/lite/plugin-data/') && endpoint !== '/media/popular' && endpoint !== '/media/groups/resolve' && !/^\/sources\/[^/]+\/browse(?:\?|$)/.test(endpoint)) scheduleSync();
     else if (Date.now() - lastSync > 60000) scheduleSync(1500, false);
     if (endpoint.startsWith('/playback/') && method === 'DELETE') void synchronize().catch(() => {});
     return value === undefined ? new Response(null, { status: 204 }) : new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
@@ -248,10 +273,12 @@ export async function afterLogout(account = actor?.id ?? localStorage.getItem('m
   resetRuntime();
   if (account) {
     clearImageTickets(account);
+    await (await import('./plugin-cache')).prunePlugins(account,[]).catch(()=>{});
     await (await import('../../web/src/player/subtitle-file-cache')).forgetSubtitleFiles(account);
   }
 }
 function resetRuntime() {
+  setPluginIndex('');
   syncFailures = 0; syncRetryAt = 0; lastSync = 0;
   if (actor) clearImageTickets(actor.id);
   clearTimeout(syncTimer); for (const abort of jobs.values()) abort.abort();
@@ -275,7 +302,12 @@ channel?.addEventListener('message', event => {
     void finishLoginSession(undefined, () => afterLogout(event.data.logoutAccountId, false));
   }
   else if (actor && (event.data.activeAccountId && event.data.activeAccountId !== actor.id)) { resetRuntime(); window.dispatchEvent(new Event('moa:profile-required')); }
-  else if (event.data.accountId && event.data.accountId === actor?.id) notifySync(event.data);
+  else if (actor && event.data.accountId === actor.id) {
+    const id=actor.id;
+    if (event.data.pluginChanged) scheduleSync(0);
+    if (event.data.sharedChanged) void readState(id).then(state=>{if(actor?.id===id)setPluginIndex(id,state?.shared?.value?.plugins);});
+    notifySync(event.data);
+  }
 });
 
 window.addEventListener('pagehide', releaseAllInline);
