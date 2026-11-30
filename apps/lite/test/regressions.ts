@@ -224,12 +224,13 @@ try {
   listVersion=1;
   const stale=await api(a,`/sources/${sourceId}/browse?mode=popular`);
   // A completed fixture HTTP response still has to traverse the worker and its IndexedDB checkpoint.
-  // Read only the cached detail while waiting so a second browse cannot trigger another upstream refresh.
+  // Inspect persisted SQLite bytes directly, without issuing any requests that could refresh the catalog.
   const deadline = Date.now() + 10000;
-  let cachedTitle = stale.items[0].title;
+  let cachedTitle: string | undefined;
   while (cachedTitle !== 'Updated Fixture Series' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 150));
-    if (listCompleted > 0) cachedTitle = (await api(a, '/media/' + media.id + '?cached=1')).title;
+    if (listCompleted > 0) cachedTitle = await a.evaluate(async ({account,id}) =>
+      (await import('/testing/api.js' as string)).storedMediaTitle(account,id), {account:me.id,id:media.id});
   }
   assert(listCompleted>0);
   assert.equal(cachedTitle, 'Updated Fixture Series');
@@ -301,6 +302,7 @@ try {
   assert.equal(await a.evaluate(async url=>{try{await fetch(url);return true;}catch{return false;}},reused.url),false);
   // The logged-out runtime drops all object URLs. Re-opening the same authenticated
   // account restores its existing local body without contacting a subtitle provider.
+  await a.close();
   const signedInAgain=await pageFor(one);
   await login(signedInAgain,'admin');await select(signedInAgain,profile.id);
   assert((await api(signedInAgain,'/playback',{episodeId:alternateEpisode})).subtitles.some((t:any)=>t.choiceId===applied.choiceId));

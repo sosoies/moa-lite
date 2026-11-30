@@ -4,6 +4,14 @@ import { SqliteDatabase } from '../sqlite.js';
 import {readState,writeState,accountLock} from '../client/storage.js';
 export async function ageCache(account: string){await accountLock(account,async()=>{const state=await readState(account);const SQL=await initSqlJs({locateFile:()=>'/runtime/sql-wasm.wasm'});const db=new SQL.Database(new Uint8Array(state.bytes));db.run('UPDATE source_read_cache SET fetched=fetched-360000');state.bytes=db.export();state.stamp=crypto.randomUUID();await writeState(account,state);db.close();});}
 
+export async function storedMediaTitle(account: string, mediaId: string) {
+  const state = await readState(account);
+  const SQL = await initSqlJs({ locateFile: () => '/runtime/sql-wasm.wasm' });
+  const db = new SqliteDatabase(SQL, new Uint8Array(state.bytes));
+  try { return db.prepare('SELECT title FROM media WHERE id=?').get(mediaId)?.title; }
+  finally { db.close(); }
+}
+
 export async function detailSnapshot(account: string, mediaId: string, expire = false) {
   return accountLock(account, async () => {
     const state = await readState(account);
